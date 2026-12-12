@@ -23,8 +23,8 @@ import { renderRating, renderProgress, renderProgressRing } from "./NumberDispla
 import { renderRelationValue } from "./RelationValueRenderer";
 import { renderInlineMarkdown, resolveInlineImageSrc, valueToTooltip } from "./InlineMarkdownRenderer";
 import { clampCardFieldWidth, getFieldWidth } from "./ColumnWidth";
-import { renderGroupExpandControls } from "./GroupExpandControls";
-import { getGroupVisibleCount } from "../data/GroupVisibility";
+import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { DragDropFeedbackState, resolveDropPlacement } from "./DragDropFeedback";
 import { resolveTitleFieldDisplay } from "../data/TitleFieldDisplay";
 import { promptMoveToPosition } from "./modals/MoveToPositionModal";
@@ -65,8 +65,7 @@ export interface GalleryRendererActions {
     beforePath?: string,
     afterPath?: string
   ): void | Promise<void>;
-  isGroupCollapsed?(field: string, key: string): boolean;
-  toggleGroupCollapsed?(field: string, key: string): void;
+  groupCollapse: GroupCollapse;
   expandGroup?(field: string, key: string, count: number): void;
   showRowMenu?(event: MouseEvent, row: RowData, context?: RowCreateContext): void;
   showColumnMenu?(event: MouseEvent, col: ColumnDef, anchorEl?: HTMLElement): void;
@@ -111,23 +110,20 @@ export class GalleryRenderer {
     this.container = container;
     container.style.setProperty("--db-gallery-card-width", `${this.getCardSize(config)}px`);
     this.rowByPath = new Map(groups.flatMap((group) => group.rows.map((row) => [row.file.path, row] as const)));
+    this.actions.groupCollapse.capture(groupField, groups);
     const grouped = container.createDiv({ cls: "db-gallery-grouped" });
     for (const group of groups) {
       const section = grouped.createDiv({ cls: "db-gallery-group" });
       const header = section.createDiv({ cls: "db-gallery-group-header" });
       this.setupGroupDropTarget(header, groupField, group.key);
-      const collapsed = Boolean(this.actions.isGroupCollapsed?.(groupField, group.key));
+      const collapsed = this.actions.groupCollapse.isCollapsed(groupField, group.key);
       section.toggleClass("is-collapsed", collapsed);
       const toggle = header.createEl("button", {
         cls: `db-gallery-group-toggle${collapsed ? " is-collapsed" : ""}`,
         attr: { type: "button", "aria-label": collapsed ? t("group.expand") : t("group.collapse") },
       });
       toggle.createSpan({ cls: "db-collapse-triangle" });
-      toggle.onclick = (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        this.actions.toggleGroupCollapsed?.(groupField, group.key);
-      };
+      bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, collapsed);
       this.renderGroupCheckbox(header, group.rows);
       renderGroupLabel(header, config, groupField, group.key, "db-gallery-group-title");
       header.createSpan({ cls: "db-gallery-group-count", text: String(group.count) });
@@ -631,8 +627,8 @@ export class GalleryRenderer {
         parsed.forEach((nodes, idx) => {
           if (idx > 0) valueEl.appendText(", ");
           if (nodes) {
-            if (parsed.length === 1) renderInlineMarkdown(valueEl, nodes, { onOpenLink, onResolveImage, sourcePath: row.file.path });
-            else renderInlineMarkdown(valueEl.createSpan(), nodes, { onOpenLink, onResolveImage, sourcePath: row.file.path });
+            if (parsed.length === 1) renderInlineMarkdown(valueEl, nodes, { app: this.app, onOpenLink, onResolveImage, sourcePath: row.file.path });
+            else renderInlineMarkdown(valueEl.createSpan(), nodes, { app: this.app, onOpenLink, onResolveImage, sourcePath: row.file.path });
           } else {
             valueEl.appendText(String(mdValues[idx]));
           }

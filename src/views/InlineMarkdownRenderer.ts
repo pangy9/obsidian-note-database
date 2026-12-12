@@ -12,15 +12,16 @@
  *    the click and opens immediately (card strategy).
  */
 
-import { App, finishRenderMath, renderMath, TFile } from "obsidian";
+import { App, Component, MarkdownRenderer, finishRenderMath, renderMath, TFile } from "obsidian";
 import { parseInlineMarkdown, type InlineMarkdownNode } from "../data/InlineMarkdown";
 import type { RowData } from "../data/types";
-import { parseTextLink } from "../data/TextLink";
+import { isExternalUrl, parseTextLink } from "../data/TextLink";
 import { markNoteHoverLink } from "./HoverLinkPreview";
 
 export type LinkClickStrategy = "table" | "card";
 
 export interface RenderInlineMarkdownOptions {
+  app?: App;
   /** Open a parsed link target. external=true → URL; otherwise internal note. */
   onOpenLink: (target: string, external: boolean) => void;
   /** Resolve an internal image target to a displayable src (e.g. vault resource path).
@@ -213,6 +214,14 @@ function appendNode(
       break;
     }
     case "link": {
+      if (node.external && !isExternalUrl(node.target)) {
+        const slot = parent.createSpan();
+        for (const child of node.label) appendNode(slot, child, options, baseClass, strategy);
+        if (options.app) {
+          void renderProtocolLink(options.app, slot, node.target, options.sourcePath ?? "", baseClass, strategy);
+        }
+        break;
+      }
       const anchor = parent.createEl("a", {
         cls: `${baseClass}-md-link ${node.external ? "external-link" : "internal-link"}`,
         attr: { href: node.external ? node.target : "#", title: node.target },
@@ -234,6 +243,30 @@ function appendNode(
       attachAnchorClick(anchor, () => options.onOpenLink(node.target, false), strategy);
       break;
     }
+  }
+}
+
+/** Ask the host Markdown renderer whether this destination is an external link. */
+async function renderProtocolLink(app: App, slot: HTMLElement, target: string, sourcePath: string,
+  baseClass: string, strategy: LinkClickStrategy): Promise<void> {
+  const component = new Component();
+  const fragment = slot.ownerDocument.createElement("div");
+  component.load();
+  try {
+    await MarkdownRenderer.render(app, `[link](<${target}>)`, fragment, sourcePath, component);
+    const native = fragment.querySelector<HTMLAnchorElement>("a.external-link[href]");
+    if (native?.getAttribute("href") !== target) return;
+    const anchor = slot.ownerDocument.createElement("a");
+    anchor.className = `${baseClass}-md-link external-link`;
+    anchor.href = target;
+    anchor.title = target;
+    anchor.append(...Array.from(slot.childNodes));
+    slot.appendChild(anchor);
+    attachAnchorClick(anchor, () => window.open(target), strategy);
+  } catch {
+    // Keep the visible label if the host cannot render this destination.
+  } finally {
+    component.unload();
   }
 }
 

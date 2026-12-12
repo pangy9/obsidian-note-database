@@ -26,8 +26,8 @@ import { getEffectiveLocale, t } from "../i18n";
 import { openDropdownMenu } from "./DropdownField";
 import { isElement } from "./DomGuards";
 import { buildMiniCalendarEventIndex, MiniCalendarMode, renderMiniCalendar } from "./CalendarMiniCalendarRenderer";
-import { renderGroupExpandControls } from "./GroupExpandControls";
-import { getGroupVisibleCount } from "../data/GroupVisibility";
+import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { markNoteHoverLink } from "./HoverLinkPreview";
 import { promptMoveToPosition } from "./modals/MoveToPositionModal";
 import { getMovePositionNeighbors, getMoveTargetNeighbors } from "../data/MovePosition";
@@ -146,8 +146,7 @@ export interface CalendarTimelineRendererActions {
   updateTimelineAnchor?(dateKey: string, label?: string, timeMinutes?: number): void;
   updateTimelineScale?(scale: TimelineScale, label?: string): boolean | Promise<boolean> | void;
   onConfigChange?(label?: string): void;
-  isGroupCollapsed?(field: string, key: string): boolean;
-  toggleGroupCollapsed?(field: string, key: string): void;
+  groupCollapse?: GroupCollapse;
   expandGroup?(field: string, key: string, count: number): void;
   readonly isReadOnly?: boolean;
   /** 统计被隐藏的无效时间事件数量；导航栏 warning 在 count > 0 时显示，缓存命中可即时返回。 */
@@ -266,6 +265,7 @@ export class CalendarTimelineRenderer {
     this.timelineRoot = null;
     this.timelineFlashWindow = null;
     this.currentVisibleRange = null;
+    this.actions.groupCollapse?.clear();
     this.currentRows = rows;
     this.rowByPath = new Map(rows.map((row) => [row.file.path, row]));
     // Explicit navigation in a non-continuous view must never clear the previous view's cache.
@@ -406,6 +406,7 @@ export class CalendarTimelineRenderer {
     // 无分组时不渲染 group header（与表格等视图一致），events 直接占满宽度；
     // collapsed 强制 false（无折叠按钮，也不应折叠唯一泳道）。
     const hasGroupField = Boolean(config.timelineGroupField);
+    this.actions.groupCollapse?.capture(config.timelineGroupField, model.lanes);
     for (const lane of model.lanes) {
       const groupEl = body.createDiv({ cls: "db-timeline-group" });
       // group 自身也带 lane key，使拖拽能解析折叠分组（折叠时无 .db-timeline-events 子元素）。
@@ -884,11 +885,7 @@ export class CalendarTimelineRenderer {
     });
     toggle.setAttribute("data-timeline-focus-key", JSON.stringify([lane.key, "toggle"]));
     toggle.createSpan({ cls: "db-collapse-triangle" });
-    toggle.onclick = (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      this.actions.toggleGroupCollapsed?.(collapseField, lane.key);
-    };
+    bindGroupToggle(toggle, this.actions.groupCollapse, collapseField, lane.key, collapsed);
     this.renderTimelineGroupTag(headerLabel, lane);
     this.actions.renderGroupSummaries?.(headerLabel, lane.events.map((event) => event.row), config);
     header.createDiv({ cls: "db-timeline-group-header-grid" });
@@ -908,7 +905,7 @@ export class CalendarTimelineRenderer {
   }
 
   private isTimelineGroupCollapsed(config: ViewConfig, field: string, key: string): boolean {
-    return this.actions.isGroupCollapsed?.(field, key) ?? (config.collapsedGroups?.[field] || []).includes(key);
+    return this.actions.groupCollapse?.isCollapsed(field, key) ?? config.collapsedGroups?.[field]?.includes(key) ?? false;
   }
 
   private renderTimelineGroupTag(parent: HTMLElement, lane: { label: string; color?: string; events: CalendarTimelineEvent[] }): void {

@@ -215,6 +215,7 @@ export class DataSource {
     // "resolved" has no file identity and fires broadly; concrete cache/vault
     // events below are the authoritative refresh signal.
     track(this.metadataCache.on("changed", (file) => {
+      if (file.extension !== "md") return;
       // 不能无条件删 overlay：延迟到达的旧 commit 事件会误删较新的 compensation overlay
       // （commit cost → compensate price → compensation overlay 已记 → 旧 commit 事件到达 →
       // 若直接 delete 会回到 cost）。只在 cache 确实追平期望状态时移除对应 key/条目。
@@ -238,9 +239,11 @@ export class DataSource {
       this.scheduleNotify("changed", file.path, undefined, "metadata");
     }));
     track(this.vault.on("modify", (file) => {
-      this.scheduleNotify("changed", file.path, undefined, "vault");
-      // 附件（图片/PDF 等）修改不触发全文对账；只有 Markdown 笔记才调度。
+      // Content changes to attachments cannot change a Markdown record. Guard
+      // before notifying computed sync and reminders, which scan the vault.
+      // Creation, deletion and renames still affect link resolution below.
       if (!(file instanceof TFile) || file.extension !== "md") return;
+      this.scheduleNotify("changed", file.path, undefined, "vault");
       // 新的磁盘证据到达：此前最终失败的对账路径重新获得调度资格。
       this.reconcileFailedPaths.delete(file.path);
       this.overlayExpiryWarned.delete(file.path);

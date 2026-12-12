@@ -11,6 +11,14 @@ export const RELEASE_NOTES: ReadonlyArray<{
   notes: Record<Exclude<ReleaseNotesLocale, "system">, string>;
 }> = [
   {
+    version: "1.3.5",
+    notes: {
+      "en": "## What's new in 1.3.5\n\n- **Expand or collapse all groups** from the grouping menu. You can also hold Alt (Option on Mac) and click a group arrow to expand or collapse all groups at that level. Board columns and subgroups work independently.\n- **Hide toolbar counts** by turning off “Show toolbar counts” in the plugin settings. This hides the counts for filters, sorts, and visible properties. Pending refresh indicators stay visible.\n- **Large tables and PDFs** load more smoothly together, including when embedded in the same note. Large tables render rows near the viewport first. Selecting and copying across screens still includes the entire range.\n- **Open app links** in inline Markdown fields to view a Zotero item, jump to an Obsidian note, or compose an email. You can still double-click a table cell to edit it.\n\nEverything remains local Markdown in your vault.",
+      "zh-CN": "## 1.3.5 更新内容\n\n- **批量折叠与展开**　在分组菜单中选择「全部折叠」或「全部展开」。也可以按住 Alt（Mac 上为 Option）点击分组箭头，一次切换同级分组。看板的主分组和子分组可分别操作。\n- **工具栏数字角标**　在插件设置中关闭「显示工具栏数字角标」，即可隐藏筛选、排序和可见属性的数量。待刷新提示仍会显示。\n- **大表格与 PDF**　大表格优先渲染可见区域附近的记录，减轻与 PDF 同时打开或嵌入同一篇笔记时的卡顿。跨屏选择和复制仍覆盖完整选区。\n- **应用链接**　在行内 Markdown 字段中点击链接，可打开 Zotero 条目、跳转到 Obsidian 笔记或撰写邮件。表格中仍可双击编辑。\n\n所有记录仍保存在 vault 内的本地 Markdown 文件中。",
+      "zh-TW": "## 1.3.5 更新內容\n\n- **批次摺疊與展開**　在分組選單中選擇「全部摺疊」或「全部展開」。也可以按住 Alt（Mac 上為 Option）點擊分組箭頭，一次切換同層分組。看板的主分組和子分組可分別操作。\n- **工具列數字角標**　在外掛設定中關閉「顯示工具列數字角標」，即可隱藏篩選、排序及可見屬性的數量。待重新整理提示仍會顯示。\n- **大型表格與 PDF**　大型表格優先顯示可見區域附近的記錄，減少與 PDF 同時開啟或嵌入同一篇筆記時的延遲。跨畫面選取和複製仍涵蓋整個選取範圍。\n- **應用程式連結**　在行內 Markdown 欄位中點擊連結，即可開啟 Zotero 項目、跳至 Obsidian 筆記或撰寫郵件。表格中仍可按兩下編輯。\n\n所有記錄仍儲存在 vault 內的本機 Markdown 檔案中。",
+    },
+  },
+  {
     version: "1.3.4",
     notes: {
       "en": "## What's new in 1.3.4\n\n- **Task reminders:** Set multiple reminder times using a date and a completion property. Preview matching records before saving; reschedule, update completion, or snooze from the inbox. Desktop system notifications are optional.\n- **Continuous timeline:** Enable continuous horizontal browsing in a timeline to scroll without paging. Reopen it on the same device to pick up where you left off.\n- **View settings:** Tuck less-used options under More and set defaults for new databases and views, including view width. Existing views stay unchanged.\n- **Fixes and improvements:** Formula and rollup filters match their result types. Checkbox filtering, sorting, and frozen columns behave more consistently. After opening a note from a calendar, timeline, or board card, you can return to the original view.\n\nEverything remains local Markdown in your vault.",

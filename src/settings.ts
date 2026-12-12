@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   defaultStatusPresetId: DEFAULT_STATUS_PRESET_ID,
   recentRecordIcons: [] as string[],
   showDatabaseIcon: true,
+  showToolbarBadges: true,
   embeddedDatabaseReadOnly: true,
   lastChangelogVersion: "",
   language: "system" as LocaleCode,
@@ -53,6 +54,7 @@ export function createDefaultSettings(): PluginSettings {
     defaultStatusPresetId: DEFAULT_SETTINGS.defaultStatusPresetId,
     recentRecordIcons: [],
     showDatabaseIcon: DEFAULT_SETTINGS.showDatabaseIcon,
+    showToolbarBadges: DEFAULT_SETTINGS.showToolbarBadges,
     embeddedDatabaseReadOnly: DEFAULT_SETTINGS.embeddedDatabaseReadOnly,
     lastChangelogVersion: DEFAULT_SETTINGS.lastChangelogVersion,
     language: DEFAULT_SETTINGS.language,
@@ -154,6 +156,16 @@ export class SettingsTab extends PluginSettingTab {
             this.app.workspace.trigger("database-icon-visibility-change");
           })
       );
+    new Setting(general)
+      .setName(t("settings.showToolbarBadges.name"))
+      .setDesc(t("settings.showToolbarBadges.desc"))
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.showToolbarBadges !== false)
+        .onChange(async value => {
+          this.plugin.settings.showToolbarBadges = value;
+          await this.plugin.saveSettings();
+          this.app.workspace.trigger("note-database-toolbar-badges-change");
+        }));
     new Setting(general)
       .setName(t("settings.embeddedDatabaseReadOnly.name"))
       .setDesc(t("settings.embeddedDatabaseReadOnly.desc"))

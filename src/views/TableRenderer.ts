@@ -14,8 +14,10 @@ import {
   getTableMinWidth as calculateTableMinWidth,
   type FrozenTableLayout,
 } from "./TableLayout";
-import { renderGroupExpandControls } from "./GroupExpandControls";
-import { getGroupVisibleCount } from "../data/GroupVisibility";
+import { TableRowWindow } from "./TableRowWindow";
+import { getSyncedFrozenLayout } from "./TableColumnLayoutSync";
+import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { promptMoveToPosition } from "./modals/MoveToPositionModal";
 import { getMovePositionNeighbors, getMoveTargetNeighbors } from "../data/MovePosition";
 import { startMobileRecordTargetMode } from "./MobileRecordTargetMode";
@@ -37,6 +39,7 @@ export interface TableRendererActions {
   toggleRowSelected(row: RowData, selected: boolean, event?: MouseEvent): void;
   areAllRowsSelected(rows: RowData[]): boolean;
   toggleRowsSelected(rows: RowData[], selected: boolean): void;
+  onRowsMounted?(): void;
   setupColumnHeader(th: HTMLElement, col: ColumnDef): void;
   setupRow(tr: HTMLElement, row: RowData, context?: RowCreateContext): void;
   renderCell(td: HTMLElement, row: RowData, col: ColumnDef): void;
@@ -55,8 +58,7 @@ export interface TableRendererActions {
     afterPath?: string
   ): void | Promise<void>;
   createEntry(defaults?: Record<string, unknown>, position?: CreateEntryPosition): void;
-  isGroupCollapsed?(field: string, key: string): boolean;
-  toggleGroupCollapsed?(field: string, key: string): void;
+  groupCollapse: GroupCollapse;
   expandGroup?(field: string, key: string, count: number): void;
   /** When true, the "+ 新建" row is not rendered */
   readonly hideCreateEntry?: boolean;
@@ -65,6 +67,34 @@ export interface TableRendererActions {
 }
 
 export class TableRenderer {
+  private rowWindow?: TableRowWindow;
+
+  get windowed(): boolean { return !!this.rowWindow; }
+
+  releaseRows(): void {
+    this.rowWindow?.dispose();
+    this.rowWindow = undefined;
+    this.rowByPath.clear();
+  }
+
+  ensureRowPath(path: string): void {
+    this.rowWindow?.ensure(path);
+  }
+
+  /** Full ordered result for a windowed table, or just one group body. */
+  windowPaths(body?: Element): string[] | undefined {
+    return this.rowWindow?.paths(body);
+  }
+
+  windowSelectionRows(): RowData[] | undefined {
+    return this.windowPaths()?.flatMap(path => this.rowByPath.get(path) ?? []);
+  }
+
+  /** Immutable optimistic edits and rollbacks replace the row object. */
+  updateRow(row: RowData): void {
+    if (this.rowByPath.has(row.file.path)) this.rowByPath.set(row.file.path, row);
+  }
+
   private rowByPath = new Map<string, RowData>();
   private draggingPath: string | undefined;
   private rowDropFeedback = new DragDropFeedbackState();
@@ -86,10 +116,11 @@ export class TableRenderer {
     const frozenLayout = this.getFrozenTableLayout(config, visibleColumns, availableWidth);
     this.renderHeader(table, config, visibleColumns, rows, frozenLayout);
     const tbody = table.createEl("tbody");
-    this.renderRows(tbody, config, rows, visibleColumns, undefined, undefined, undefined, frozenLayout);
+    this.renderRows(container, tbody, config, rows, visibleColumns, undefined, undefined, undefined, frozenLayout);
     if (!this.actions.hideCreateEntry) {
       this.renderNewRow(tbody, visibleColumns.length + this.getUtilityColumnCount(config), undefined, rows);
     }
+    this.rowWindow?.connect();
   }
 
   renderGroupedTable(
@@ -99,6 +130,7 @@ export class TableRenderer {
     groups: TableGroup[],
     groupField?: string
   ): void {
+    this.actions.groupCollapse.capture(groupField, rows.length ? groups : []);
     this.clearTable(containerEl);
     this.rowByPath = new Map(rows.map((row) => [row.file.path, row]));
 
@@ -123,7 +155,7 @@ export class TableRenderer {
       });
       if (groupField) this.setupGroupDropTarget(groupHeader, groupField, group.key);
       groupHeader.style.minWidth = `${tableMinWidth}px`;
-      const collapsed = Boolean(groupField && this.actions.isGroupCollapsed?.(groupField, group.key));
+      const collapsed = Boolean(groupField && this.actions.groupCollapse.isCollapsed(groupField, group.key));
       groupHeader.toggleClass("is-collapsed", collapsed);
       // label + 计数 + 汇总 items 同层横向 sticky（header 自身被 flex 拉伸满宽，
       // sticky 位移余量为 0 钉不住）：横向滚动时整组信息与冻结列一起留在视口。
@@ -135,11 +167,7 @@ export class TableRenderer {
           attr: { type: "button", "aria-label": collapsed ? t("group.expand") : t("group.collapse") },
         });
         toggle.createSpan({ cls: "db-collapse-triangle" });
-        toggle.onclick = (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          this.actions.toggleGroupCollapsed?.(groupField, group.key);
-        };
+        bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, collapsed);
       }
       renderGroupLabel(label, config, groupField, group.key, "db-group-title-text");
       label.createSpan({ cls: "db-group-count", text: String(group.count) });
@@ -161,7 +189,7 @@ export class TableRenderer {
       const tbody = table.createEl("tbody");
       if (groupField) this.setupGroupDropTarget(tbody, groupField, group.key);
       const visibleCount = groupField ? getGroupVisibleCount(config, groupField, group.key, group.rows.length) : group.rows.length;
-      this.renderRows(tbody, config, group.rows.slice(0, visibleCount), visibleColumns, groupField, group.key, groups, frozenLayout);
+      this.renderRows(containerEl, tbody, config, group.rows.slice(0, visibleCount), visibleColumns, groupField, group.key, groups, frozenLayout);
       if (!this.actions.hideCreateEntry) {
         const computedGroup = Boolean(groupField) && isComputedGroupField(config, groupField);
         const defaults = (!computedGroup && groupField) ? this.getGroupDefaults(config, groupField, group.key) : undefined;
@@ -169,6 +197,7 @@ export class TableRenderer {
       }
       if (groupField) renderGroupExpandControls(tableWrap, config, groupField, group.key, group.rows.length, this.actions);
     }
+    this.rowWindow?.connect();
   }
 
   /**
@@ -182,6 +211,7 @@ export class TableRenderer {
     rows: RowData[],
     changedPaths: ReadonlySet<string>
   ): boolean {
+    if (this.windowed) return false;
     const table = container.querySelector<HTMLElement>(":scope > .db-table-wrap > table.db-table");
     const tbody = table?.querySelector<HTMLElement>(":scope > tbody");
     if (!table || !tbody) return false;
@@ -232,6 +262,7 @@ export class TableRenderer {
     groupField: string,
     changedPaths: ReadonlySet<string>
   ): boolean {
+    if (this.windowed) return false;
     const grouped = container.querySelector<HTMLElement>(":scope > .db-grouped-table");
     if (!grouped) return false;
     // Group summaries depend on every row in the group. Until their DOM has a
@@ -252,13 +283,14 @@ export class TableRenderer {
       frozenLayout: FrozenTableLayout;
     }> = [];
 
+    const collapsedKeys = new Set(config.collapsedGroups?.[groupField]);
     for (let index = 0; index < groups.length; index += 1) {
       const group = groups[index];
       const header = renderedHeaders[index];
       if (header.getAttribute("data-note-database-group-key") !== group.key) return false;
       if (header.querySelector<HTMLElement>(".db-group-count")?.textContent !== String(group.count)) return false;
 
-      const collapsed = Boolean(this.actions.isGroupCollapsed?.(groupField, group.key));
+      const collapsed = collapsedKeys.has(group.key);
       if (header.classList.contains("is-collapsed") !== collapsed) return false;
       if (collapsed) continue;
 
@@ -326,6 +358,7 @@ export class TableRenderer {
   }
 
   private clearTable(container: HTMLElement): void {
+    this.releaseRows();
     this.stopMobileTargetMode?.();
     this.stopMobileTargetMode = undefined;
     this.rowDropFeedback.clear();
@@ -490,6 +523,7 @@ export class TableRenderer {
   }
 
   private renderRows(
+    container: HTMLElement,
     tbody: HTMLElement,
     config: ViewConfig,
     rows: RowData[],
@@ -499,9 +533,26 @@ export class TableRenderer {
     groups?: TableGroup[],
     frozenLayout?: FrozenTableLayout,
   ): void {
-    for (const row of rows) {
-      this.renderRow(tbody, config, row, rows, columns, groupField, groupKey, groups, frozenLayout);
+    const win = container.ownerDocument.defaultView;
+    if (this.rowByPath.size < 200 || !win || typeof win.ResizeObserver !== "function") {
+      for (const row of rows) {
+        this.renderRow(tbody, config, row, rows, columns, groupField, groupKey, groups, frozenLayout);
+      }
+      return;
     }
+    this.rowWindow ??= new TableRowWindow(container, win, () => this.actions.onRowsMounted?.());
+    if (rows.length) {
+      this.renderRow(tbody, config, rows[0], rows, columns, groupField, groupKey, groups, frozenLayout);
+    }
+    this.rowWindow.addBody(tbody, rows.map(row => row.file.path), (path, before) => {
+      const latest = this.rowByPath.get(path);
+      if (!latest || latest.file.path !== path) {
+        // A rename can precede its debounced refresh. Never show a stale value.
+        return tbody.insertBefore(tbody.ownerDocument.createElement("tr"), before);
+      }
+      return this.renderRow(tbody, config, latest, rows, columns, groupField, groupKey, groups,
+        getSyncedFrozenLayout(tbody) ?? frozenLayout, before);
+    });
   }
 
   private renderRow(
@@ -514,10 +565,11 @@ export class TableRenderer {
     groupKey?: string,
     groups?: TableGroup[],
     frozenLayout?: FrozenTableLayout,
+    anchor?: HTMLElement,
   ): HTMLElement {
-    const tr = tbody.createEl("tr", {
-      attr: { "data-note-database-row-path": row.file.path },
-    });
+    const tr = tbody.ownerDocument.createElement("tr");
+    tr.setAttr("data-note-database-row-path", row.file.path);
+    tbody.insertBefore(tr, anchor ?? null);
     this.actions.applyConditionalFormat?.(tr, row, config);
     if (groupField && groupKey != null) {
       tr.setAttr("data-note-database-group-field", groupField);

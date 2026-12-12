@@ -69,12 +69,14 @@ A database never duplicates your notes — the eight views are just different le
 | ![Calendar month view](assets/screenshots/calendar-view-month.png) | ![Calendar week view](assets/screenshots/calendar-view-week.png) |
 | Arrange all-day and multi-day records in a monthly overview. | Work with all-day and timed records on a detailed weekly grid. |
 
-## New in 1.3.4
+## New in 1.3.5
 
-- **Task reminders:** Set multiple reminder times using a date and a completion property. Preview matching records before saving; reschedule, update completion, or snooze from the inbox. Desktop system notifications are optional.
-- **Continuous timeline:** Enable continuous horizontal browsing in a timeline to scroll without paging. Reopen it on the same device to pick up where you left off.
-- **View settings:** Tuck less-used options under More and set defaults for new databases and views, including view width. Existing views stay unchanged.
-- **Fixes and improvements:** Formula and rollup filters match their result types. Checkbox filtering, sorting, and frozen columns behave more consistently. After opening a note from a calendar, timeline, or board card, you can return to the original view.
+- **Expand or collapse all groups** from the grouping menu. You can also hold Alt (Option on Mac) and click a group arrow to expand or collapse all groups at that level. Board columns and subgroups work independently.
+- **Hide toolbar counts** by turning off “Show toolbar counts” in the plugin settings. This hides the counts for filters, sorts, and visible properties. Pending refresh indicators stay visible.
+- **Large tables and PDFs** load more smoothly together, including when embedded in the same note. Large tables render rows near the viewport first. Selecting and copying across screens still includes the entire range.
+- **Open app links** in inline Markdown fields to view a Zotero item, jump to an Obsidian note, or compose an email. You can still double-click a table cell to edit it.
+
+## Task reminders, continuous timeline, and view settings
 
 | Reminder rules and preview | Reminder inbox |
 | --- | --- |

@@ -85,3 +85,82 @@ export function setGroupExpandedCount(config: ViewConfig, field: string, key: st
   else delete next[field];
   config.expandedGroupRows = Object.keys(next).length > 0 ? next : undefined;
 }
+
+interface CollapseGroup {
+  key: string;
+  subgroups?: readonly { key: string }[];
+}
+
+/** One per view host. Use the actual rendered group identities, including empty
+ * groups, subgroups of closed columns and timeline-specific lane keys. */
+export class GroupCollapse {
+  private readonly keys = new Map<string, Set<string>>();
+  private readonly collapsed = new Map<string, Set<string>>();
+
+  constructor(
+    private readonly getConfig: () => ViewConfig | undefined,
+    private readonly onChange: (config: ViewConfig) => void,
+  ) {}
+
+  clear(): void {
+    this.keys.clear();
+    this.collapsed.clear();
+  }
+
+  capture(field: string | undefined, groups: readonly CollapseGroup[], subgroupField?: string): void {
+    this.clear();
+    if (!field) return;
+    this.keys.set(field, new Set(groups.map(group => group.key)));
+    if (subgroupField && subgroupField !== field) {
+      const subkeys = new Set<string>();
+      for (const group of groups) {
+        for (const subgroup of group.subgroups ?? []) subkeys.add(subgroup.key);
+      }
+      this.keys.set(subgroupField, subkeys);
+    }
+    // A collapsed view can have thousands of headers. Avoid an array scan per header.
+    const saved = this.getConfig()?.collapsedGroups;
+    for (const name of this.keys.keys()) {
+      const list = saved?.[name];
+      this.collapsed.set(name, new Set(Array.isArray(list) ? list : []));
+    }
+  }
+
+  isCollapsed(field: string, key: string): boolean {
+    return this.collapsed.get(field)?.has(key) ?? false;
+  }
+
+  canSetAll(field: string, collapsed: boolean): boolean {
+    const keys = this.keys.get(field);
+    if (!keys?.size) return false;
+    for (const key of keys) if (this.isCollapsed(field, key) !== collapsed) return true;
+    return false;
+  }
+
+  setAll(field: string, collapsed: boolean): void {
+    this.set(field, collapsed);
+  }
+
+  toggle(field: string, key: string, all: boolean): void {
+    this.set(field, !this.isCollapsed(field, key), all ? undefined : key);
+  }
+
+  private set(field: string, collapsed: boolean, singleKey?: string): void {
+    const config = this.getConfig();
+    const keys = this.keys.get(field);
+    if (!config || !keys?.size || (singleKey !== undefined && !keys.has(singleKey))) return;
+    const saved = config.collapsedGroups?.[field];
+    const current = new Set<string>(Array.isArray(saved) ? saved : []);
+    const before = current.size;
+    for (const key of singleKey === undefined ? keys : [singleKey]) {
+      if (collapsed) current.add(key);
+      else current.delete(key);
+    }
+    if (current.size === before) return;
+    const next = { ...config.collapsedGroups, [field]: Array.from(current) };
+    if (!current.size) delete next[field];
+    this.collapsed.set(field, current);
+    config.collapsedGroups = next;
+    this.onChange(config);
+  }
+}

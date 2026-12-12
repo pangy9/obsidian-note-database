@@ -235,6 +235,7 @@ export class CellRenderer {
           if (nodes) {
             td.empty();
             renderInlineMarkdown(td, nodes, {
+            app: this.app,
               sourcePath: row.file.path,
               linkClickStrategy: "table",
               onOpenLink: (target, external) => {
@@ -744,6 +745,7 @@ export class CellRenderer {
 
     const host = target.closest<HTMLElement>(".note-database-container") || window.activeDocument.body;
     const popover = host.createDiv({ cls: "db-cell-option-popover db-relation-popover" });
+    target.addClass("db-cell-popover-editing");
     suppressClickWhileTextSelected(popover);
     const header = popover.createDiv({ cls: "db-relation-popover-header" });
     header.createDiv({ cls: "db-relation-popover-title", text: col.label || col.key });
@@ -763,6 +765,7 @@ export class CellRenderer {
       if (closed) return;
       closed = true;
       popover.remove();
+      target.removeClass("db-cell-popover-editing");
       window.activeDocument.removeEventListener("mousedown", onOutside, true);
       if (this.activeOptionPopoverClose === close) this.activeOptionPopoverClose = undefined;
       session?.onClose?.();
@@ -897,6 +900,7 @@ export class CellRenderer {
       : [normalizeOptionValueForKey(optionKey, currentValue)].filter(Boolean);
     const selected = new Set(originalValues);
     const popover = host.createDiv({ cls: "db-cell-option-popover" });
+    td.addClass("db-cell-popover-editing");
     suppressClickWhileTextSelected(popover);
     let activeOptionIndex = 0;
     let closed = false;
@@ -917,6 +921,7 @@ export class CellRenderer {
       if (this.activeInlineEditorCancel === closeFromKeyboard) this.activeInlineEditorCancel = undefined;
       if (sessionClose && this.activeTextEditClose === sessionClose) this.activeTextEditClose = undefined;
       popover.remove();
+      td.removeClass("db-cell-popover-editing");
       // Clean up any leaked color picker popups on window.activeDocument.body
       window.activeDocument.body.querySelectorAll(".db-color-picker-popup").forEach(el => el.remove());
       window.activeDocument.removeEventListener("mousedown", onOutside, true);

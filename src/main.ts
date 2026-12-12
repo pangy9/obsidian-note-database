@@ -99,6 +99,7 @@ export default class NoteDatabasePlugin extends Plugin {
   private pendingDatabaseFileOpenFile?: TFile;
   private pendingDatabaseFileOpenLeaf?: WorkspaceLeaf;
   private pendingVaultPropertyRefresh: number | null = null;
+  private pendingTabMark: number | null = null;
   private readonly commandNameKeys: Record<string, string> = {
     "show-record-reminders": "reminder.inbox",
     "configure-record-reminders": "reminder.configureDatabase",
@@ -293,7 +294,7 @@ export default class NoteDatabasePlugin extends Plugin {
     this.registerEvent(this.app.metadataCache.on("resolved", () => this.migrateDatabaseFileOrderOnce()));
     this.registerEvent(this.app.workspace.on("file-open", (file) => {
       if (file instanceof TFile) this.scheduleDatabaseFileViewOpen(file);
-      this.markDatabaseFileTabs();
+      this.scheduleDatabaseTabMark();
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
       this.currentWorkspaceLeaf = leaf;
@@ -302,12 +303,13 @@ export default class NoteDatabasePlugin extends Plugin {
       if (file instanceof TFile) this.scheduleDatabaseFileViewOpen(file, leaf || undefined);
     }));
     this.registerEvent(this.app.workspace.on("layout-change", () => {
-      this.markDatabaseFileTabs();
+      this.scheduleDatabaseTabMark();
       if (this.isDatabasePluginLeaf(this.currentWorkspaceLeaf)) return;
       const file = this.app.workspace.getActiveFile();
       if (file instanceof TFile) this.scheduleDatabaseFileViewOpen(file);
     }));
     this.registerEvent(this.app.metadataCache.on("changed", (file) => {
+      if (file.extension !== "md") return;
       this.scheduleVaultPropertyCacheRefresh();
       this.databaseFileConfigCache.delete(file.path);
       if (this.isDatabasePluginLeaf(this.currentWorkspaceLeaf)) return;
@@ -458,7 +460,8 @@ export default class NoteDatabasePlugin extends Plugin {
         this.settings.embeddedDatabaseReadOnly !== false,
         () => this.settings.showDatabaseIcon !== false,
         () => this.settings.settingsFolding,
-        (databaseId, change, reverse) => this.renameReminderCompletionOptions(databaseId, change, reverse)
+        (databaseId, change, reverse) => this.renameReminderCompletionOptions(databaseId, change, reverse),
+        () => this.settings.showToolbarBadges !== false,
       ));
     });
     this.registerMarkdownCodeBlockProcessor("database-view", (source, el, ctx) => {
@@ -476,7 +479,8 @@ export default class NoteDatabasePlugin extends Plugin {
         this.settings.embeddedDatabaseReadOnly !== false,
         () => this.settings.showDatabaseIcon !== false,
         () => this.settings.settingsFolding,
-        (databaseId, change, reverse) => this.renameReminderCompletionOptions(databaseId, change, reverse)
+        (databaseId, change, reverse) => this.renameReminderCompletionOptions(databaseId, change, reverse),
+        () => this.settings.showToolbarBadges !== false,
       ));
     });
     window.setTimeout(() => this.markDatabaseFileTabs(), 1000);
@@ -513,6 +517,12 @@ export default class NoteDatabasePlugin extends Plugin {
   private scheduleDatabaseFileViewOpen(file: TFile, leaf?: WorkspaceLeaf, delay = 0): void {
     if (this.pendingDatabaseFileOpen !== null) {
       window.clearTimeout(this.pendingDatabaseFileOpen);
+    }
+    if (file.extension !== "md") {
+      this.pendingDatabaseFileOpen = null;
+      this.pendingDatabaseFileOpenFile = undefined;
+      this.pendingDatabaseFileOpenLeaf = undefined;
+      return;
     }
     const previousFile = this.pendingDatabaseFileOpenFile;
     this.pendingDatabaseFileOpenFile = file;
@@ -3021,6 +3031,15 @@ private findOpenDatabaseFileView(sourcePath: string): DatabaseView | null {
     return values.filter(Boolean);
   }
 
+  /** File-open and layout-change often describe the same navigation. Scan once. */
+  private scheduleDatabaseTabMark(): void {
+    if (this.pendingTabMark !== null) return;
+    this.pendingTabMark = window.setTimeout(() => {
+      this.pendingTabMark = null;
+      this.markDatabaseFileTabs();
+    }, 50);
+  }
+
   private markDatabaseFileTabs(): void {
     const applyTabState = (leaf: WorkspaceLeaf, isDatabaseFile: boolean, containerEl?: HTMLElement): void => {
       const tabHeaderEl = (leaf as unknown as { tabHeaderEl?: HTMLElement }).tabHeaderEl;
@@ -3056,7 +3075,7 @@ private findOpenDatabaseFileView(sourcePath: string): DatabaseView | null {
         const path = self?.getAttribute("data-path");
         if (!path) continue;
         const file = this.app.vault.getAbstractFileByPath(path);
-        const fm = file instanceof TFile
+        const fm = file instanceof TFile && file.extension === "md"
           ? this.app.metadataCache.getFileCache(file)?.frontmatter
           : undefined;
         const isDb = file instanceof TFile && fm?.["db_view"] === true;
@@ -3141,6 +3160,10 @@ private findOpenDatabaseFileView(sourcePath: string): DatabaseView | null {
     this.closeReminderWindows();
     this.recordReminderService?.destroy();
     this.recordReminderService = undefined;
+    if (this.pendingTabMark !== null) {
+      window.clearTimeout(this.pendingTabMark);
+      this.pendingTabMark = null;
+    }
     if (this.pendingVaultPropertyRefresh !== null) {
       window.clearTimeout(this.pendingVaultPropertyRefresh);
       this.pendingVaultPropertyRefresh = null;

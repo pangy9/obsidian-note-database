@@ -13,7 +13,7 @@ import { createDropdownField, DropdownOption, openDropdownMenu } from "./Dropdow
 import { CalendarTimelineToolbarRenderer } from "./CalendarTimelineToolbarRenderer";
 import type { SettingsFoldingPreferences } from "../data/SettingsFolding";
 import { isDateLikeColumnType } from "../data/DateTimeFormat";
-import { isEmptyGroupVisibilityColumn, shouldShowEmptyGroups } from "../data/GroupVisibility";
+import { type GroupCollapse, isEmptyGroupVisibilityColumn, shouldShowEmptyGroups } from "../data/GroupVisibility";
 import { getDateGroupMode } from "../data/GroupDisplay";
 import { isHTMLElement } from "./DomGuards";
 import { renderRecordIcon } from "./RecordIconRenderer";
@@ -48,6 +48,7 @@ export interface ToolbarActions {
   updateDatabaseDescription?(description: string): void;
   editDatabaseIcon?(anchor: HTMLElement): void;
   showDatabaseIcon?: boolean;
+  showToolbarBadges?: boolean;
   toggleDatabaseIcon?(): void;
   addDatabase(): void;
   deleteDatabase(): void;
@@ -66,6 +67,8 @@ export interface ToolbarActions {
   setGroupOrderMode(mode: GroupOrderMode): void;
   setShowEmptyGroups(field: string, value: boolean): void;
   setGroupDateMode(field: string, mode: DateGroupMode): void;
+  groupCollapse: GroupCollapse;
+  getActiveGroupField(): string;
   setGroupRowLimit(limit: number): void;
   setBoardSubgroupEnabled(enabled: boolean): void;
   setBoardSubgroupField(value: string): void;
@@ -116,7 +119,6 @@ export class ToolbarRenderer {
   private groupPopoverConfig?: ViewConfig;
   private groupPopoverViewType?: DatabaseViewType;
   private groupPopoverActions?: ToolbarActions;
-  private groupPopoverState?: DatabaseViewState;
   private groupRowLimitEditingCustom = false;
   private groupRowLimitFocusCustomInput = false;
   private viewTabPopover?: HTMLElement;
@@ -154,6 +156,7 @@ export class ToolbarRenderer {
     const showGroupButton = viewType !== "chart" && viewType !== "calendar" && !isFormView;
     const showColumnButton = viewType !== "chart";
 
+    containerEl.toggleClass("db-hide-toolbar-badges", actions.showToolbarBadges === false);
     if (actions.hideHeaderChrome) return;
 
     const header = containerEl.createDiv({ cls: "db-header" });
@@ -278,7 +281,7 @@ export class ToolbarRenderer {
       button.onclick = open;
     }
     if (showGroupButton) {
-      this.renderGroupSelect(right, currentView, state, actions);
+      this.renderGroupSelect(right, currentView, actions);
       if (showColumnButton) this.renderColumnButton(right, currentView, state, actions);
     } else if (showColumnButton) {
       this.renderColumnButton(right, currentView, state, actions);
@@ -1198,11 +1201,10 @@ export class ToolbarRenderer {
   private renderGroupSelect(
     toolbar: HTMLElement,
     config: ViewConfig | undefined,
-    state: DatabaseViewState,
     actions: ToolbarActions
   ): string {
     const currentViewType = config?.viewType || "table";
-    const groupValue = config ? this.resolveGroupValue(config, currentViewType, state) : state.groupByField;
+    const groupValue = config ? actions.getActiveGroupField() : "";
     const btn = this.createIconButton(toolbar, "", t("toolbar.group"), "db-group-btn");
     this.appendToolbarSvg(btn, ToolbarRenderer.ICONS.group);
     if (groupValue) btn.addClass("is-active");
@@ -1215,27 +1217,16 @@ export class ToolbarRenderer {
       this.closeViewTabPopover();
       this.closeExportPopover();
       this.closeTitleActionsPopover();
-      this.renderGroupPopover(btn, config, currentViewType, actions, state);
+      this.renderGroupPopover(btn, config, currentViewType, actions);
     };
     return groupValue || "";
-  }
-
-  private resolveGroupValue(
-    config: ViewConfig,
-    viewType: DatabaseViewType,
-    state: DatabaseViewState
-  ): string {
-    return viewType === "board"
-      ? config.boardGroupField || ""
-      : state.groupByField || "";
   }
 
   private renderGroupPopover(
     anchorEl: HTMLElement,
     config: ViewConfig,
     currentViewType: DatabaseViewType,
-    actions: ToolbarActions,
-    state: DatabaseViewState
+    actions: ToolbarActions
   ): void {
     const root = anchorEl.closest(".note-database-container");
     if (!root) return;
@@ -1249,9 +1240,8 @@ export class ToolbarRenderer {
     this.groupPopoverConfig = config;
     this.groupPopoverViewType = currentViewType;
     this.groupPopoverActions = actions;
-    this.groupPopoverState = state;
 
-    const groupValue = this.resolveGroupValue(config, currentViewType, state);
+    const groupValue = actions.getActiveGroupField();
     this.populateGroupPopover(panel, config, currentViewType, groupValue, actions);
 
     positionToolbarPopover(panel, anchorEl);
@@ -1293,6 +1283,7 @@ export class ToolbarRenderer {
 
     const groupColumn = config.schema.columns.find((col) => col.key === groupValue);
     if (groupValue && groupColumn) {
+      this.renderGroupCollapseButtons(header, groupValue, actions.groupCollapse);
       this.renderGroupPopoverSection(panel, t("toolbar.groupOptions"));
       if (isEmptyGroupVisibilityColumn(config, groupColumn)) {
         this.renderGroupVisibilitySwitch(panel, config, groupValue, actions);
@@ -1335,16 +1326,30 @@ export class ToolbarRenderer {
     const config = this.groupPopoverConfig;
     const viewType = this.groupPopoverViewType;
     const actions = this.groupPopoverActions;
-    const state = this.groupPopoverState;
-    if (!config || !viewType || !actions || !state) return;
+    if (!config || !viewType || !actions) return;
 
     const scrollTop = panel.scrollTop;
     panel.empty();
 
-    const groupValue = this.resolveGroupValue(config, viewType, state);
+    const groupValue = actions.getActiveGroupField();
 
     this.populateGroupPopover(panel, config, viewType, groupValue, actions);
     panel.scrollTop = scrollTop;
+  }
+
+  private renderGroupCollapseButtons(parent: HTMLElement, field: string, groups: GroupCollapse): void {
+    const bar = parent.createDiv({ cls: "db-panel-header-actions db-group-bulk-actions" });
+    for (const collapsed of [false, true]) {
+      const button = bar.createEl("button", { cls: "db-group-bulk-action", attr: { type: "button" } });
+      setIcon(button.createSpan(), collapsed ? "chevrons-down-up" : "chevrons-up-down");
+      button.createSpan({ text: collapsed ? t("group.collapseGroups") : t("group.expandGroups") });
+      button.disabled = !groups.canSetAll(field, collapsed);
+      button.onclick = event => {
+        event.stopPropagation();
+        this.closeGroupPopover();
+        groups.setAll(field, collapsed);
+      };
+    }
   }
 
   private renderGroupPopoverSection(panel: HTMLElement, title: string): void {
@@ -1489,7 +1494,8 @@ export class ToolbarRenderer {
     groupValue: string,
     actions: ToolbarActions
   ): void {
-    this.renderGroupPopoverSection(panel, t("toolbar.subgroupBy"));
+    const heading = panel.createDiv({ cls: "db-group-popover-section-title db-group-subheading" });
+    heading.createSpan({ text: t("toolbar.subgroupBy") });
     const candidates = this.getBoardSubgroupCandidates(config, groupValue);
     const subgroupField = config.boardSubgroupField || "";
     const hasActiveSubgroup = candidates.some((col) => col.key === subgroupField);
@@ -1497,7 +1503,9 @@ export class ToolbarRenderer {
       this.renderGroupPopoverNotice(panel, t("toolbar.noAvailableBoardSubgroupFields"), "info");
       return;
     }
-    if (!hasActiveSubgroup) {
+    if (hasActiveSubgroup) {
+      this.renderGroupCollapseButtons(heading, subgroupField, actions.groupCollapse);
+    } else {
       this.renderGroupPopoverNotice(panel, t("toolbar.selectBoardSubgroupField"), "info");
     }
     for (const col of candidates) {

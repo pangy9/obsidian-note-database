@@ -495,6 +495,7 @@ export class FormRenderer {
         const nodes = parseInlineMarkdown(raw);
         if (nodes) {
           renderInlineMarkdown(preview, nodes, {
+            app: actions.app,
             baseClass: "db-text",
             linkClickStrategy: "table",
             onOpenLink: (target, external) => {

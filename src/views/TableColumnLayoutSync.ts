@@ -1,5 +1,12 @@
 import { ColumnDef, ViewConfig } from "../data/types";
-import { getFrozenTableLayout, getTableColumnStyle, getTableLayout } from "./TableLayout";
+import { type FrozenTableLayout, getFrozenTableLayout, getTableColumnStyle, getTableLayout } from "./TableLayout";
+
+// A resized column can change sticky offsets while some rows have no cells.
+const syncedFrozenLayouts = new WeakMap<Element, FrozenTableLayout>();
+
+export function getSyncedFrozenLayout(body: HTMLElement): FrozenTableLayout | undefined {
+  return body.parentElement ? syncedFrozenLayouts.get(body.parentElement) : undefined;
+}
 
 export function syncTableColumnLayouts(root: ParentNode, config: ViewConfig): void {
   if (typeof CSS === "undefined" || !CSS.escape) return;
@@ -56,7 +63,9 @@ function applyFrozenCells(
   selectionWidth: number,
   iconWidth: number,
 ): void {
-  const { frozenCount, iconOffset, dataOffsets } = getFrozenTableLayout(selectionWidth, iconWidth, dataWidths, config.frozenColumnCount);
+  const frozenLayout = getFrozenTableLayout(selectionWidth, iconWidth, dataWidths, config.frozenColumnCount);
+  syncedFrozenLayouts.set(table, frozenLayout);
+  const { frozenCount, iconOffset, dataOffsets } = frozenLayout;
   table.querySelectorAll<HTMLElement>(".db-select-col, .db-record-icon-col").forEach((cell) => {
     const left = cell.classList.contains("db-select-col") ? 0 : iconOffset;
     cell.toggleClass("db-frozen-cell", left !== undefined);

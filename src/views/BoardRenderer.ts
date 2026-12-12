@@ -28,8 +28,8 @@ import { renderRating, renderProgress, renderProgressRing } from "./NumberDispla
 import { renderRelationValue } from "./RelationValueRenderer";
 import { renderInlineMarkdown, resolveInlineImageSrc, valueToTooltip } from "./InlineMarkdownRenderer";
 import { clampCardFieldWidth, getFieldWidth } from "./ColumnWidth";
-import { renderGroupExpandControls } from "./GroupExpandControls";
-import { getGroupVisibleCount } from "../data/GroupVisibility";
+import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { isSameBoardGroup, resolveBoardCardDropIntent, resolveBoardColumnByPoint, resolveBoardContainerDropOrder, type BoardDropCandidate } from "../data/BoardContainerDrop";
 import { resolveTitleFieldDisplay } from "../data/TitleFieldDisplay";
 import { isImeComposing } from "../data/KeyboardUtils";
@@ -78,8 +78,7 @@ export interface BoardRendererActions {
   editCell(target: HTMLElement, row: RowData, col: ColumnDef, event?: MouseEvent): void;
   editFileName?(target: HTMLElement, row: RowData, currentName: string): void;
   getColumns(config: ViewConfig): ColumnDef[];
-  isGroupCollapsed?(field: string, key: string): boolean;
-  toggleGroupCollapsed?(field: string, key: string): void;
+  groupCollapse: GroupCollapse;
   expandGroup?(field: string, key: string, count: number): void;
   showRowMenu?(event: MouseEvent, row: RowData, context?: RowCreateContext): void;
   showColumnMenu?(event: MouseEvent, col: ColumnDef, anchorEl?: HTMLElement): void;
@@ -135,6 +134,7 @@ export class BoardRenderer {
     this.boardSubgroupField = config.boardSubgroupEnabled !== false && config.boardSubgroupField && config.boardSubgroupField !== groupField
       ? config.boardSubgroupField
       : undefined;
+    this.actions.groupCollapse.capture(groupField, groups, this.boardSubgroupField);
     board.style.setProperty("--db-board-column-width", `${this.getBoardColumnWidth(config)}px`);
     this.attachBoardContainerDropHandlers(board, groupField);
     for (const group of groups) {
@@ -317,7 +317,7 @@ export class BoardRenderer {
     });
 
     const header = column.createDiv({ cls: "db-board-column-header" });
-    const columnCollapsed = Boolean(this.actions.isGroupCollapsed?.(groupField, group.key));
+    const columnCollapsed = this.actions.groupCollapse.isCollapsed(groupField, group.key);
     column.toggleClass("is-collapsed", columnCollapsed);
     if (this.canReorderGroups() && !this.isPhoneLayout()) {
       header.draggable = true;
@@ -333,11 +333,7 @@ export class BoardRenderer {
       attr: { type: "button", "aria-label": columnCollapsed ? t("group.expand") : t("group.collapse") },
     });
     toggle.createSpan({ cls: "db-collapse-triangle" });
-    toggle.onclick = (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      this.actions.toggleGroupCollapsed?.(groupField, group.key);
-    };
+    bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, columnCollapsed);
     if (!this.actions.isReadOnly) {
       const checkbox = header.createEl("input", { cls: "db-board-column-checkbox", attr: { type: "checkbox" } });
       checkbox.checked = this.actions.areAllRowsSelected(group.rows);
@@ -393,18 +389,14 @@ export class BoardRenderer {
   ): void {
     const section = parent.createDiv({ cls: "db-board-subgroup" });
     const header = section.createDiv({ cls: "db-board-subgroup-header" });
-    const collapsed = Boolean(this.actions.isGroupCollapsed?.(subgroupField, subgroup.key));
+    const collapsed = this.actions.groupCollapse.isCollapsed(subgroupField, subgroup.key);
     section.toggleClass("is-collapsed", collapsed);
     const toggle = header.createEl("button", {
       cls: `db-board-subgroup-toggle${collapsed ? " is-collapsed" : ""}`,
       attr: { type: "button", "aria-label": collapsed ? t("group.expand") : t("group.collapse") },
     });
     toggle.createSpan({ cls: "db-collapse-triangle" });
-    toggle.onclick = (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      this.actions.toggleGroupCollapsed?.(subgroupField, subgroup.key);
-    };
+    bindGroupToggle(toggle, this.actions.groupCollapse, subgroupField, subgroup.key, collapsed);
     if (!this.actions.isReadOnly) {
       const checkbox = header.createEl("input", { cls: "db-board-subgroup-checkbox", attr: { type: "checkbox" } });
       checkbox.checked = this.actions.areAllRowsSelected(subgroup.rows);
@@ -1104,8 +1096,8 @@ export class BoardRenderer {
         parsed.forEach((nodes, idx) => {
           if (idx > 0) valueEl.appendText(", ");
           if (nodes) {
-            if (parsed.length === 1) renderInlineMarkdown(valueEl, nodes, { onOpenLink, onResolveImage, sourcePath: row.file.path });
-            else renderInlineMarkdown(valueEl.createSpan(), nodes, { onOpenLink, onResolveImage, sourcePath: row.file.path });
+            if (parsed.length === 1) renderInlineMarkdown(valueEl, nodes, { app: this.app, onOpenLink, onResolveImage, sourcePath: row.file.path });
+            else renderInlineMarkdown(valueEl.createSpan(), nodes, { app: this.app, onOpenLink, onResolveImage, sourcePath: row.file.path });
           } else {
             valueEl.appendText(String(mdValues[idx]));
           }

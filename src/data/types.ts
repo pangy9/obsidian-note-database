@@ -623,6 +623,7 @@ export interface PluginSettings {
   recentRecordIcons?: string[];
   /** Show the database icon in the header (global toggle). Default true. */
   showDatabaseIcon?: boolean;
+  showToolbarBadges?: boolean;
   /** Keep embedded code-block databases read-only (default true for compatibility). */
   embeddedDatabaseReadOnly?: boolean;
   /** Last plugin version whose changelog was shown to the user. */

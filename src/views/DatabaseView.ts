@@ -52,7 +52,7 @@ import {
 } from "../data/ColumnTypes";
 import { getDefaultGroupOrder, getEffectiveGroupOrder, mergeGroupOrder, numericGroupSortValue } from "../data/GroupOrder";
 import { formatGroupKeyDisplay, isComputedGroupField, resolveGroupCreateDefaults } from "../data/GroupDisplay";
-import { setShowEmptyGroups, setGroupExpandedCount, withEmptyOptionGroups } from "../data/GroupVisibility";
+import { GroupCollapse, setShowEmptyGroups, setGroupExpandedCount, withEmptyOptionGroups } from "../data/GroupVisibility";
 import { isEmptyGroupId, moveMultiSelectGroupValue } from "../data/MultiSelect";
 import { generateRanks, rankBetween, rebalanceRanks, resolveNewEntryRankBounds } from "../data/ManualOrder";
 import { CellEditSession, CellOptionTransaction, CellRenderer } from "./CellRenderer";
@@ -390,6 +390,11 @@ export class DatabaseView extends FileView {
   private chartRenderer = new ChartRenderer();
   private chartToolbarRenderer = new ChartToolbarRenderer();
   private mobileColumnWidthPanelCleanup?: () => void;
+  private readonly groupCollapse = new GroupCollapse(() => this.getConfig(), () => {
+    this.pendingUndoLabel = t("undo.groupCollapseConfig");
+    this.scheduleConfigSave();
+    this.refresh();
+  });
   private calendarTimelineRenderer = new CalendarTimelineRenderer({
     app: this.app,
     openRow: (row) => this.dataSource.openNote(row.file),
@@ -405,8 +410,7 @@ export class DatabaseView extends FileView {
     reorderTimelineEvent: (row, beforePath, afterPath) => this.moveRowToPosition(row.file.path, beforePath, afterPath),
     moveTimelineEventToGroup: (row, field, fromGroupKey, toGroupKey, beforePath, afterPath) =>
       this.moveRowToGroupAndPosition(row, field, fromGroupKey, toGroupKey, beforePath, afterPath),
-    isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.getConfig(), field, key),
-    toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.getConfig(), field, key),
+    groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.getConfig(), field, key, count),
     getTimelineInvalidEventCount: () => this.getTimelineInvalidEventCount(),
     openTimelineInvalidEvents: () => { void this.openInvalidEvents(); },
@@ -666,6 +670,12 @@ export class DatabaseView extends FileView {
       toggleRowSelected: (row, selected, event) => this.toggleRowSelected(row, selected, event),
       areAllRowsSelected: (rows) => rows.length > 0 && rows.every((row) => this.selectedRows.has(row.file.path)),
       toggleRowsSelected: (rows, selected) => this.toggleRowsSelected(rows, selected),
+      onRowsMounted: () => {
+        if (this.cellSelection) this.renderCellSelectionClasses();
+        if (this.pendingRevealColumnKey) this.applyPendingColumnHighlight();
+        const query = this.vs().searchText;
+        if (query && this.containerEl_) highlightSearchMatches(this.containerEl_, query);
+      },
       setupColumnHeader: (th, col) => this.setupColumnHeader(th, col),
       setupRow: (tr, row, context) => this.setupRowInteractions(tr, row, context),
       renderCell: (td, row, col) => this.renderCell(td, row, col),
@@ -678,8 +688,7 @@ export class DatabaseView extends FileView {
       moveRowToGroupAndPosition: (row, field, fromGroupKey, toGroupKey, beforePath, afterPath) =>
         this.moveRowToGroupAndPosition(row, field, fromGroupKey, toGroupKey, beforePath, afterPath),
       createEntry: (defaults, position) => this.guardedCreateEntry(defaults, position),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.getConfig(), field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.getConfig(), field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.getConfig(), field, key, count),
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
     });
@@ -703,8 +712,7 @@ export class DatabaseView extends FileView {
       editCell: (target, row, col, event) => this.cellRenderer.startEdit(target, row, col, event),
       editFileName: (target, row, currentName) => this.cellRenderer.editFileName(target, row, currentName),
       getColumns: (config) => getVisibleColumns(config, this.rows, this.vs(), this.pendingShowColumns),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.getConfig(), field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.getConfig(), field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.getConfig(), field, key, count),
       showRowMenu: (event, row, context) => this.rowMenu.show(event, row, context),
       showColumnMenu: (event, col, anchorEl) => this.showContextMenu(event, col, anchorEl, {
@@ -733,8 +741,7 @@ export class DatabaseView extends FileView {
       moveRowsToGroup: (row, field, fromGroupKey, toGroupKey) => this.updateBoardGroup(row, field, toGroupKey, fromGroupKey),
       moveRowToGroupAndPosition: (row, field, fromGroupKey, toGroupKey, beforePath, afterPath) =>
         this.moveRowToGroupAndPosition(row, field, fromGroupKey, toGroupKey, beforePath, afterPath),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.getConfig(), field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.getConfig(), field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.getConfig(), field, key, count),
       showRowMenu: (event, row, context) => this.rowMenu.show(event, row, context),
       showColumnMenu: (event, col, anchorEl) => this.showContextMenu(event, col, anchorEl, {
@@ -762,8 +769,7 @@ export class DatabaseView extends FileView {
       moveRowsToGroup: (row, field, fromGroupKey, toGroupKey) => this.updateBoardGroup(row, field, toGroupKey, fromGroupKey),
       moveRowToGroupAndPosition: (row, field, fromGroupKey, toGroupKey, beforePath, afterPath) =>
         this.moveRowToGroupAndPosition(row, field, fromGroupKey, toGroupKey, beforePath, afterPath),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.getConfig(), field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.getConfig(), field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.getConfig(), field, key, count),
       showRowMenu: (event, row, context) => this.rowMenu.show(event, row, context),
       showColumnMenu: (event, col, anchorEl) => this.showContextMenu(event, col, anchorEl, {
@@ -1435,6 +1441,7 @@ export class DatabaseView extends FileView {
   }
 
   async onClose(): Promise<void> {
+    this.tableRenderer.releaseRows();
     this.refreshCoordinator.destroy();
     this.chartRenderer.destroy();
     this.calendarRenderer.destroy();
@@ -1903,6 +1910,7 @@ export class DatabaseView extends FileView {
   private getCellSelectionFocusContext(): { td: HTMLElement; row: RowData; col: ColumnDef } | null {
     if (!this.cellSelection || !this.containerEl_) return null;
     const { rowPath, colKey } = this.getCellSelectionActiveAddress();
+    this.tableRenderer.ensureRowPath(rowPath);
     const active = window.activeDocument.activeElement;
     const focusedCell = isHTMLElement(active)
       ? active.closest<HTMLElement>("td[data-note-database-row-path][data-note-database-column-key]")
@@ -1935,6 +1943,7 @@ export class DatabaseView extends FileView {
 
   private scrollCellIntoView(addr: CellAddress): void {
     if (!this.containerEl_) return;
+    this.tableRenderer.ensureRowPath(addr.rowPath);
     const td = this.containerEl_.querySelector<HTMLElement>(
       `td[data-note-database-row-path="${CSS.escape(addr.rowPath)}"][data-note-database-column-key="${CSS.escape(addr.colKey)}"]`
     );
@@ -2081,6 +2090,7 @@ export class DatabaseView extends FileView {
       updateDatabaseDescription: (description) => this.updateDatabaseDescription(description),
       editDatabaseIcon: (anchor) => this.openDatabaseIconPicker(anchor),
       showDatabaseIcon: getNoteDatabasePlugin(this.app)?.settings.showDatabaseIcon !== false,
+      showToolbarBadges: getNoteDatabasePlugin(this.app)?.settings.showToolbarBadges !== false,
       toggleDatabaseIcon: () => { void this.toggleDatabaseIcon(); },
       setViewType: (value, viewIndex) => this.setViewType(value, viewIndex),
       setDisplayWidth: (value) => this.setDisplayWidth(value),
@@ -2099,6 +2109,8 @@ export class DatabaseView extends FileView {
       setGroupOrderMode: (mode) => this.setGroupOrderMode(mode),
       setShowEmptyGroups: (field, value) => this.setShowEmptyGroups(field, value),
       setGroupDateMode: (field, mode) => this.setGroupDateMode(field, mode),
+      groupCollapse: this.groupCollapse,
+      getActiveGroupField: () => this.getActiveGroupField(this.getConfig()),
       setGroupRowLimit: (limit) => this.setGroupRowLimit(limit),
       setBoardSubgroupEnabled: (enabled) => this.setBoardSubgroupEnabled(enabled),
       setBoardSubgroupField: (value) => this.setBoardSubgroupField(value),
@@ -2489,6 +2501,9 @@ export class DatabaseView extends FileView {
    * rows only when the rendered ungrouped or grouped structure is identical.
    */
   private tryPatchExternalTableRows(paths: string[]): boolean {
+    // A windowed table has empty anchors. Rebuild from the full query so an
+    // offscreen edit cannot leave a previous result captured by its renderer.
+    if (this.tableRenderer.windowed) return false;
     if (!this.containerEl_ || !this.hasActiveDatabase() || paths.length === 0) return false;
     const config = this.getConfig();
     const state = this.vs();
@@ -4039,6 +4054,7 @@ export class DatabaseView extends FileView {
     if (viewport && this.containerEl_) {
       const container = this.containerEl_;
       window.requestAnimationFrame(() => {
+        if (viewport.rowAnchor) this.tableRenderer.ensureRowPath(viewport.rowAnchor.path);
         restoreDatabaseViewport(container, viewport);
         this.revealPendingColumn();
       });
@@ -4668,6 +4684,8 @@ export class DatabaseView extends FileView {
   }
 
   private getRenderedSelectionRows(): RowData[] {
+    const windowRows = this.tableRenderer.windowSelectionRows();
+    if (windowRows) return windowRows;
     if (!this.containerEl_) return [];
     const rowByPath = new Map(this.rows.map((row) => [row.file.path, row]));
     const seen = new Set<string>();
@@ -4793,11 +4811,11 @@ export class DatabaseView extends FileView {
     const activeAddress = this.cellSelection ? this.getCellSelectionActiveAddress() : null;
     const isFocusCell = activeAddress?.rowPath === address.rowPath
       && activeAddress.colKey === address.colKey;
-    td.toggleClass("db-cell-range-selected", this.isCellSelected(address.rowPath, address.colKey));
+    if (!this.tableRenderer.windowed) td.toggleClass("db-cell-range-selected", this.isCellSelected(address.rowPath, address.colKey));
     td.toggleClass("db-cell-focus", isFocusCell);
     td.toggleClass("db-cell-cut-source", Boolean(this.pendingCellCut?.addressKeys.has(`${address.rowPath}\u0000${address.colKey}`)));
     td.tabIndex = -1;
-    const hasGridTabStop = this.containerEl_?.querySelector(
+    const hasGridTabStop = !this.cellSelection && this.containerEl_?.querySelector(
       'td[data-note-database-row-path][data-note-database-column-key][tabindex="0"]'
     );
     td.tabIndex = isFocusCell || (!this.cellSelection && !hasGridTabStop) ? 0 : -1;
@@ -4899,6 +4917,8 @@ export class DatabaseView extends FileView {
   }
 
   private getRenderedTableRowPaths(): string[] {
+    const windowPaths = this.tableRenderer.windowPaths();
+    if (windowPaths) return windowPaths;
     if (!this.containerEl_) return [];
     const paths: string[] = [];
     const seen = new Set<string>();
@@ -4913,6 +4933,7 @@ export class DatabaseView extends FileView {
 
   private getRenderedTableRowCreateContext(rowPath: string, anchor?: HTMLElement): RowCreateContext | undefined {
     if (!this.containerEl_) return undefined;
+    this.tableRenderer.ensureRowPath(rowPath);
     const anchoredRow = anchor?.closest<HTMLElement>("tr[data-note-database-row-path]");
     const active = window.activeDocument.activeElement;
     const focusedRow = isHTMLElement(active)
@@ -4925,17 +4946,20 @@ export class DatabaseView extends FileView {
     );
     if (!rowEl) return undefined;
     const tbody = rowEl.closest("tbody");
-    const visibleRows = tbody
-      ? Array.from(tbody.querySelectorAll<HTMLElement>("tr[data-note-database-row-path]"))
-          .map((element) => this.rows.find((row) => row.file.path === element.dataset.noteDatabaseRowPath))
-          .filter((row): row is RowData => Boolean(row))
-      : this.rows;
+    const byPath = new Map(this.rows.map(row => [row.file.path, row]));
+    const visibleRows = tbody ? this.tableBodyPaths(tbody)
+      .map(path => byPath.get(path)).filter((row): row is RowData => Boolean(row)) : this.rows;
     const groupField = rowEl.getAttribute("data-note-database-group-field");
     const groupKey = rowEl.getAttribute("data-note-database-group-key");
     return {
       visibleRows,
       groups: groupField != null && groupKey != null ? [{ field: groupField, key: groupKey }] : undefined,
     };
+  }
+
+  private tableBodyPaths(body: Element): string[] {
+    return this.tableRenderer.windowPaths(body) ??
+      this.getSelectionPaths(body, "tr[data-note-database-row-path]");
   }
 
   private getRenderedTableColumnKeys(): string[] {
@@ -6965,6 +6989,8 @@ export class DatabaseView extends FileView {
   }
 
   private render(): void {
+    this.tableRenderer.releaseRows();
+    this.groupCollapse.clear();
     this.applyDisplayWidth();
     this.closeCalendarTimelineSearchResultsPanel();
     this.containerEl_?.toggleClass("has-selection-status", false);
@@ -7835,7 +7861,7 @@ export class DatabaseView extends FileView {
     this.containerEl_.querySelectorAll<HTMLElement>(".db-table").forEach((table) => {
       this.syncScopeSelectionInput(
         table.querySelector<HTMLInputElement>("thead .db-select-col input[type='checkbox']"),
-        this.getSelectionPaths(table, "tbody tr[data-note-database-row-path]")
+        this.tableBodyPaths(table.querySelector("tbody") ?? table)
       );
     });
     this.containerEl_.querySelectorAll<HTMLElement>(".db-board-column").forEach((column) => {
@@ -7880,7 +7906,7 @@ export class DatabaseView extends FileView {
     }
   }
 
-  private getSelectionPaths(parent: HTMLElement, selector: string): string[] {
+  private getSelectionPaths(parent: Element, selector: string): string[] {
     return Array.from(parent.querySelectorAll<HTMLElement>(selector))
       .map((el) => el.getAttribute("data-note-database-row-path") || "")
       .filter((path) => path.length > 0);
@@ -8157,6 +8183,7 @@ export class DatabaseView extends FileView {
 
   private findRenderedRowElement(path: string): HTMLElement | null {
     if (!this.containerEl_) return null;
+    this.tableRenderer.ensureRowPath(path);
     const candidates = Array.from(
       this.containerEl_.querySelectorAll<HTMLElement>("[data-note-database-row-path]:not(.db-timeline-window-jump)")
     );
@@ -8618,9 +8645,10 @@ export class DatabaseView extends FileView {
       );
     } catch (err) {
       this.applyFrontmatterChangeToRenderedRows(rollback);
-      if (row && col) {
-        if (!updatesRecordIcon || this.isRowFieldRendered(row, col)) this.updateCellDOM(row, col);
-        if (updatesRecordIcon && config) this.updateRecordIconDOM(row, config);
+      const restored = this.rows.find(candidate => candidate.file.path === change.path);
+      if (restored && col) {
+        if (!updatesRecordIcon || this.isRowFieldRendered(restored, col)) this.updateCellDOM(restored, col);
+        if (updatesRecordIcon && config) this.updateRecordIconDOM(restored, config);
       }
       new Notice(t("errors.updateFailed", { error: String(err) }));
       return;
@@ -8636,6 +8664,8 @@ export class DatabaseView extends FileView {
     // 共享对象（历史渲染的行/其他持有者），原地写入会污染缓存本身——共享该对象的
     // 其他条目串显脏值且任何刷新都无法恢复。失败回滚同样经由本函数（回滚=一次反向 change）。
     this.rows = applyChangeToRenderedRows(this.rows, change, (value: unknown) => this.cloneFillValue(value));
+    const current = this.rows.find(row => row.file.path === change.path);
+    if (current) this.tableRenderer.updateRow(current);
     // Optimistic edits and their rollback both change the links currently displayed.
     // Keep subscriptions aligned even when no full refresh follows the write.
     this.updateRelationReferenceDeps(this.rows, this.getActiveDb());
@@ -8725,6 +8755,7 @@ export class DatabaseView extends FileView {
       const config = this.getConfig();
       if (config) applyConditionalFormat(newTd, row, config, this.getActiveDb(), col.key);
       this.setupTableCellSelection(newTd, row, col);
+      if (this.tableRenderer.windowed && this.cellSelection) this.renderCellSelectionClasses();
       if (!this.isPhoneLayout() && this.canFillColumn(col)) {
         this.setupTableFillHandle(newTd, row, col);
       }
@@ -8745,10 +8776,12 @@ export class DatabaseView extends FileView {
     const sourceValue = this.cloneFillValue(this.getFillValue(sourceRow, col));
     sourceCell.addClass("is-fill-source");
     let targetCells: HTMLElement[] = [];
+    let addresses: CellAddress[] = [];
 
     const clearTargets = () => {
       for (const cell of targetCells) cell.removeClass("is-fill-target");
       targetCells = [];
+      addresses = [];
     };
     const updateTargets = (clientX: number, clientY: number) => {
       const element = window.activeDocument.elementFromPoint(clientX, clientY) as HTMLElement | null;
@@ -8757,9 +8790,13 @@ export class DatabaseView extends FileView {
         clearTargets();
         return;
       }
-      const nextCells = this.getTableFillRange(sourceCell, targetCell, tbody);
       clearTargets();
-      targetCells = nextCells;
+      addresses = this.getTableFillRange(sourceCell, targetCell, tbody);
+      // Paint only mounted targets. A drag spanning offscreen rows must still
+      // write the whole range without materializing thousands of cells.
+      const keys = new Set(addresses.map(a => `${a.rowPath}\u0000${a.colKey}`));
+      targetCells = Array.from(tbody.querySelectorAll<HTMLElement>("td[data-note-database-column-key]"))
+        .filter(cell => keys.has(`${cell.dataset.noteDatabaseRowPath}\u0000${cell.dataset.noteDatabaseColumnKey}`));
       for (const cell of targetCells) cell.addClass("is-fill-target");
     };
     const onMove = (moveEvent: MouseEvent) => {
@@ -8770,7 +8807,7 @@ export class DatabaseView extends FileView {
       window.activeDocument.removeEventListener("mousemove", onMove, true);
       window.activeDocument.removeEventListener("mouseup", onUp, true);
       sourceCell.removeClass("is-fill-source");
-      const plan = this.getFillTargetPlan(targetCells);
+      const plan = this.getFillTargetPlan(addresses);
       clearTargets();
       if (plan.targets.length > 0) void this.applyTableFill(plan, sourceValue);
       else if (plan.skipped > 0) new Notice(t("notice.noEditableCellsSkipped", { skipped: plan.skipped }));
@@ -8780,21 +8817,13 @@ export class DatabaseView extends FileView {
     updateTargets(event.clientX, event.clientY);
   }
 
-  private getTableFillRange(sourceCell: HTMLElement, targetCell: HTMLElement, tbody: Element): HTMLElement[] {
+  private getTableFillRange(sourceCell: HTMLElement, targetCell: HTMLElement, tbody: Element): CellAddress[] {
     if (sourceCell === targetCell) return [];
-    const rows = Array.from(tbody.querySelectorAll<HTMLElement>("tr[data-note-database-row-path]"));
-    const sourceRow = sourceCell.closest("tr");
-    const targetRow = targetCell.closest("tr");
-    const sourceIndex = sourceRow ? rows.indexOf(sourceRow) : -1;
-    const targetIndex = targetRow ? rows.indexOf(targetRow) : -1;
+    const paths = this.tableBodyPaths(tbody);
+    const sourceIndex = paths.indexOf(sourceCell.dataset.noteDatabaseRowPath ?? "");
+    const targetIndex = paths.indexOf(targetCell.dataset.noteDatabaseRowPath ?? "");
     if (sourceIndex < 0 || targetIndex < 0) return [];
-
-    const firstRow = rows[0];
-    const visibleColKeys = firstRow
-      ? Array.from(firstRow.querySelectorAll<HTMLElement>("td[data-note-database-column-key]"))
-        .map((cell) => cell.dataset.noteDatabaseColumnKey)
-        .filter((key): key is string => Boolean(key))
-      : [];
+    const visibleColKeys = this.getRenderedTableColumnKeys();
     const sourceColKey = sourceCell.dataset.noteDatabaseColumnKey;
     const targetColKey = targetCell.dataset.noteDatabaseColumnKey;
     const sourceColIndex = sourceColKey ? visibleColKeys.indexOf(sourceColKey) : -1;
@@ -8805,27 +8834,22 @@ export class DatabaseView extends FileView {
     const rowEnd = Math.max(sourceIndex, targetIndex);
     const colStart = Math.min(sourceColIndex, targetColIndex);
     const colEnd = Math.max(sourceColIndex, targetColIndex);
-    const cells: HTMLElement[] = [];
+    const cells: CellAddress[] = [];
     for (let rowIndex = rowStart; rowIndex <= rowEnd; rowIndex++) {
       for (let colIndex = colStart; colIndex <= colEnd; colIndex++) {
         if (rowIndex === sourceIndex && colIndex === sourceColIndex) continue;
-        const key = visibleColKeys[colIndex];
-        const cell = rows[rowIndex]?.querySelector<HTMLElement>(`td[data-note-database-column-key="${CSS.escape(key)}"]`);
-        if (!cell) continue;
-        cells.push(cell);
+        cells.push({ rowPath: paths[rowIndex], colKey: visibleColKeys[colIndex] });
       }
     }
     return cells;
   }
 
-  private getFillTargetPlan(cells: HTMLElement[]): BatchTargetPlan {
+  private getFillTargetPlan(cells: CellAddress[]): BatchTargetPlan {
     const rowByPath = new Map(this.rows.map((row) => [row.file.path, row]));
     const seen = new Set<string>();
     const targets: FillTarget[] = [];
     let skipped = 0;
-    for (const cell of cells) {
-      const path = cell.dataset.noteDatabaseRowPath;
-      const colKey = cell.dataset.noteDatabaseColumnKey;
+    for (const { rowPath: path, colKey } of cells) {
       if (!path || !colKey) continue;
       const key = `${path}\u0000${colKey}`;
       if (seen.has(key)) continue;
@@ -10637,23 +10661,6 @@ export class DatabaseView extends FileView {
     this.scheduleConfigSave();
   }
 
-  private isGroupCollapsed(config: ViewConfig | undefined, field: string, key: string): boolean {
-    if (!config) return false;
-    return (config.collapsedGroups?.[field] || []).includes(key);
-  }
-
-  private toggleGroupCollapsed(config: ViewConfig | undefined, field: string, key: string): void {
-    if (!config) return;
-    const current = new Set(config.collapsedGroups?.[field] || []);
-    if (current.has(key)) current.delete(key);
-    else current.add(key);
-    config.collapsedGroups = { ...(config.collapsedGroups || {}), [field]: Array.from(current) };
-    if (config.collapsedGroups[field].length === 0) delete config.collapsedGroups[field];
-    this.pendingUndoLabel = t("undo.groupCollapseConfig");
-    this.scheduleConfigSave();
-    this.refresh();
-  }
-
   private expandGroup(config: ViewConfig | undefined, field: string, key: string, count: number): void {
     if (!config) return;
     setGroupExpandedCount(config, field, key, count);
@@ -11190,7 +11197,7 @@ export class DatabaseView extends FileView {
     // 数据重读后目标库成员可能变化：失效 relation 状态判定的记忆化。
     this.invalidateRelationScopeMemo();
     if (!this.containerEl_) return;
-    // Snapshot rendered DOM row order (not this.rows) — group reordering or
+    // Snapshot the complete table order (not this.rows) — group reordering or
     // filtering may change the visible row order without changing this.rows.
     const prevRenderedPaths = this.getRenderedTableRowPaths().join("\n");
     const nextViewType = this.hasActiveDatabase() ? (this.getConfig()?.viewType || "table") : "table";
@@ -11208,13 +11215,16 @@ export class DatabaseView extends FileView {
       .forEach(el => el.remove());
     this.render();
     // Detect whether the rendered row order changed (sort, filter, search,
-    // group order, view switch, data reload).  Use rendered DOM paths, not
+    // group order, view switch, data reload).  Use logical table paths, not
     // this.rows, so group reordering is also detected.
     const nextRenderedPaths = this.getRenderedTableRowPaths().join("\n");
     if (prevRenderedPaths !== nextRenderedPaths) {
       this.collapseCellSelectionForRowSetChange();
     }
-    if (viewport && this.containerEl_) restoreDatabaseViewport(this.containerEl_, viewport);
+    if (viewport && this.containerEl_) {
+      if (viewport.rowAnchor) this.tableRenderer.ensureRowPath(viewport.rowAnchor.path);
+      restoreDatabaseViewport(this.containerEl_, viewport);
+    }
     if (rawViewport && this.containerEl_) {
       this.containerEl_.scrollTop = rawViewport.top;
       this.containerEl_.scrollLeft = rawViewport.left;

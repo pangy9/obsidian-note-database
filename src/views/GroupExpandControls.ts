@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { getGroupRowLimit, getGroupVisibleCount } from "../data/GroupVisibility";
+import { type GroupCollapse, getGroupRowLimit, getGroupVisibleCount } from "../data/GroupVisibility";
 import { ViewConfig } from "../data/types";
 
 export interface GroupExpandActions {
@@ -45,4 +45,18 @@ export function renderGroupExpandControls(
     collapse.onclick = () => actions.expandGroup?.(field, key, 0);
   }
   return true;
+}
+
+/** The modifier follows the clicked arrow's direction even in a mixed group. */
+export function bindGroupToggle(
+  button: HTMLButtonElement, collapse: GroupCollapse | undefined,
+  field: string, key: string, collapsed: boolean,
+): void {
+  button.setAttribute("aria-expanded", String(!collapsed));
+  button.title = t("group.toggleAllHint");
+  button.onclick = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    collapse?.toggle(field, key, event.altKey);
+  };
 }

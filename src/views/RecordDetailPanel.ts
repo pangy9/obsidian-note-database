@@ -377,8 +377,8 @@ function renderRecordValue(
       parsed.forEach((nodes, idx) => {
         if (idx > 0) valueEl.appendText(", ");
         if (nodes) {
-          if (parsed.length === 1) renderInlineMarkdown(valueEl, nodes, { onOpenLink, onResolveImage, sourcePath: row.file.path });
-          else renderInlineMarkdown(valueEl.createSpan(), nodes, { onOpenLink, onResolveImage, sourcePath: row.file.path });
+          if (parsed.length === 1) renderInlineMarkdown(valueEl, nodes, { app: app, onOpenLink, onResolveImage, sourcePath: row.file.path });
+          else renderInlineMarkdown(valueEl.createSpan(), nodes, { app: app, onOpenLink, onResolveImage, sourcePath: row.file.path });
         } else {
           valueEl.appendText(safeString(mdValues[idx]));
         }

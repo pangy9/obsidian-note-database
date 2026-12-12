@@ -34,7 +34,7 @@ import {
 } from "../data/ColumnTypes";
 import { getDefaultGroupOrder, getEffectiveGroupOrder, mergeGroupOrder, numericGroupSortValue } from "../data/GroupOrder";
 import { formatGroupKeyDisplay } from "../data/GroupDisplay";
-import { setShowEmptyGroups, setGroupExpandedCount, withEmptyOptionGroups } from "../data/GroupVisibility";
+import { GroupCollapse, setShowEmptyGroups, setGroupExpandedCount, withEmptyOptionGroups } from "../data/GroupVisibility";
 import { getEffectiveFilterRules } from "../data/FilterRules";
 import { CellAddress, serializeSelectedCells, getCellDisplayText, parseClipboardTable } from "../data/ClipboardSerializer";
 import { getTablePasteValue, planTablePasteLayout } from "../data/TablePastePlan";
@@ -179,6 +179,11 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     renderRecordIcon: (parent, row, config, compact) => this.renderEmbeddedRecordIcon(parent, row, config, compact),
     applyConditionalFormat: (element, row, config) => applyConditionalFormat(element, row, config, this.currentDbConfig),
   }));
+  private readonly groupCollapse = new GroupCollapse(() => this.config, config => {
+    this.persistEmbeddedConfigLocally(config);
+    this.renderResults(config);
+    this.saveEmbeddedConfigInBackground();
+  });
   private calendarTimelineRenderer = new CalendarTimelineRenderer(this.withEmbeddedReadonly<ConstructorParameters<typeof CalendarTimelineRenderer>[0]>({
     app: this.app,
     openRow: (row) => this.dataSource.openNote(row.file),
@@ -186,8 +191,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     isReadOnly: this.isEmbedReadOnly(),
     updateEventDates: (row, changes) => this.updateEmbeddedEventDates(row, changes),
     reorderTimelineEvent: (row, before, after) => this.moveRowToPosition(row.file.path, before, after),
-    isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.config, field, key),
-    toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.config, field, key),
+    groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.config, field, key, count),
     onTimelineViewportChanged: (root, config, redrawn) => this.refreshTimelineSearchOnPan(root, config, redrawn),
     getTimelinePositionSource: () => this.currentSourcePath || this.sourcePath,
@@ -322,6 +326,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     private getShowDatabaseIcons: () => boolean = () => true,
     private readonly getSettingsFolding: () => SettingsFoldingPreferences | undefined = () => undefined,
     renameReminderCompletion?: (databaseId: string, change: ReminderCompletionRename, reverse: boolean) => Promise<void>,
+    private readonly getShowToolbarBadges: () => boolean = () => true,
   ) {
     super(containerEl);
     const isCodeBlock = persistMode === "codeblock";
@@ -405,12 +410,17 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       toggleRowSelected: (row, selected, event) => this.toggleRowSelected(row, selected, event),
       areAllRowsSelected: (rows) => rows.length > 0 && rows.every((row) => this.selectedRows.has(row.file.path)),
       toggleRowsSelected: (rows, selected) => this.toggleRowsSelected(rows, selected),
+      onRowsMounted: () => {
+        if (this.cellSelection) this.renderEmbedCellSelectionClasses();
+        const query = this.config && this.vs(this.config).searchText;
+        if (query) highlightSearchMatches(this.containerEl, query);
+      },
       setupColumnHeader: (th, col) => this.columnHeaderController.setup(th, col),
       setupRow: (tr, row) => this.rowMenu.attachToRow(tr, row),
       renderCell: (td, row, col) => {
         if (this.isEmbedReadOnly()) this.renderReadOnlyCell(td, row, col);
         else this.cellRenderer.renderCell(td, row, col);
-        td.toggleClass("db-cell-range-selected", this.isEmbedCellSelected(row.file.path, col.key));
+        if (!this.tableRenderer.windowed) td.toggleClass("db-cell-range-selected", this.isEmbedCellSelected(row.file.path, col.key));
         this.setupEmbedCellSelection(td, row, col);
       },
       setupFillHandle: (td, row, col) => this.setupEmbeddedFillHandle(td, row, col),
@@ -421,8 +431,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       moveRowsToGroup: (row, field, from, to) => this.updateBoardGroup(row, field, to, from),
       moveRowToGroupAndPosition: (row, field, from, to, before, after) => this.moveEmbeddedRecord(row, [{ field, fromGroupKey: from, toGroupKey: to }], before, after),
       createEntry: (defaults) => { if (!this.isEmbedReadOnly()) void this.createBlankEntry(defaults); },
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.config, field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.config, field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.config, field, key, count),
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
       get isReadOnly() { return readOnly(); },
@@ -444,8 +453,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       toggleRowsSelected: (rows, selected) => this.toggleRowsSelected(rows, selected),
       editCell: (target, row, col, event) => this.cellRenderer.startEdit(target, row, col, event),
       getColumns: (config) => getVisibleColumns(config, this.rows, this.vs(config), this.pendingShowColumns),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.config, field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.config, field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.config, field, key, count),
       showRowMenu: (event, row) => this.rowMenu.show(event, row),
       showColumnMenu: (event, col, anchorEl) => this.showColumnContextMenu(event, col, anchorEl, false),
@@ -471,8 +479,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       moveRowToPosition: (movedPath, beforePath, afterPath) => this.moveRowToPosition(movedPath, beforePath, afterPath),
       moveRowsToGroup: (row, field, from, to) => this.updateBoardGroup(row, field, to, from),
       moveRowToGroupAndPosition: (row, field, from, to, before, after) => this.moveEmbeddedRecord(row, [{ field, fromGroupKey: from, toGroupKey: to }], before, after),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.config, field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.config, field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.config, field, key, count),
       showRowMenu: (event, row) => this.rowMenu.show(event, row),
       showColumnMenu: (event, col, anchorEl) => this.showColumnContextMenu(event, col, anchorEl, false),
@@ -496,8 +503,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       moveRowToPosition: (movedPath, beforePath, afterPath) => this.moveRowToPosition(movedPath, beforePath, afterPath),
       moveRowsToGroup: (row, field, from, to) => this.updateBoardGroup(row, field, to, from),
       moveRowToGroupAndPosition: (row, field, from, to, before, after) => this.moveEmbeddedRecord(row, [{ field, fromGroupKey: from, toGroupKey: to }], before, after),
-      isGroupCollapsed: (field, key) => this.isGroupCollapsed(this.config, field, key),
-      toggleGroupCollapsed: (field, key) => this.toggleGroupCollapsed(this.config, field, key),
+      groupCollapse: this.groupCollapse,
     expandGroup: (field, key, count) => this.expandGroup(this.config, field, key, count),
       showRowMenu: (event, row) => this.rowMenu.show(event, row),
       showColumnMenu: (event, col, anchorEl) => this.showColumnContextMenu(event, col, anchorEl, false),
@@ -610,6 +616,9 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     this.getRefreshWindow().addEventListener("focus", this.handleWindowFocusBound);
     this.containerEl.addEventListener("keydown", this.handleEmbedKeydownBound);
     this.registerEvent(this.app.workspace.on("css-change", () => this.chartRenderer.refreshTheme()));
+    this.registerEvent(this.app.workspace.on("note-database-toolbar-badges-change" as never, () => {
+      this.containerEl.toggleClass("db-hide-toolbar-badges", !this.getShowToolbarBadges());
+    }));
     this.registerEvent(this.app.workspace.on("note-database-embedded-readonly-change" as never, (setting: unknown) => {
       const value = setting !== false;
       if (this.embeddedReadOnly === value) return;
@@ -629,6 +638,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
 
   onunload(): void {
     this.unloaded = true;
+    this.tableRenderer.releaseRows();
     this.clearEmbeddedHistoryNoticeTimer();
     this.formRenderer.destroy();
     this.closeBulkFieldMenu?.();
@@ -733,6 +743,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     const hostViewport = captureEmbeddedHostViewport(this.containerEl);
     const pos = scroll ?? this.saveScroll();
     const descriptionScroll = this.saveDescriptionScroll();
+    this.tableRenderer.releaseRows();
     this.containerEl.empty();
     this.containerEl.toggleClass("note-database-embed-headerless", this.shouldHideHeaderChrome());
     const config = this.getEmbeddedConfig();
@@ -1016,6 +1027,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
    * accepted only when the complete rendered structure still matches.
    */
   private tryPatchChangedTableRows(paths: string[]): boolean {
+    if (this.tableRenderer.windowed) return false;
     const config = this.config;
     if (!config || paths.length === 0 || config.viewType !== "table") return false;
     const state = this.vs(config);
@@ -1230,6 +1242,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   }
 
   private renderResults(config: ViewConfig, options: { viewport?: DatabaseViewportRequest } = {}): void {
+    this.tableRenderer.releaseRows();
+    this.groupCollapse.clear();
     this.closeCalendarTimelineSearchResultsPanel();
     closeRecordDetailPanel();
     const hostViewport = captureEmbeddedHostViewport(this.containerEl);
@@ -1530,6 +1544,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   }
 
   private findRenderedRowElement(path: string): HTMLElement | null {
+    this.tableRenderer.ensureRowPath(path);
     const candidates = Array.from(
       this.containerEl.querySelectorAll<HTMLElement>("[data-note-database-row-path]:not(.db-timeline-window-jump)")
     );
@@ -1562,6 +1577,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       : { ...baseDbConfig, views: baseDbConfig.views.map((view, idx) => (idx === this.currentViewIndex ? config : view)) };
     this.toolbarRenderer.render(this.containerEl, [{ config: dbConfig, sourcePath: this.currentSourcePath }], 0, this.currentViewIndex, this.vs(config), {
       getSettingsFolding: this.getSettingsFolding,
+      showToolbarBadges: this.getShowToolbarBadges(),
       selectDatabase: () => undefined,
       selectViewInView: (_dbIndex: number, viewIndex: number) => {
         if (!this.currentDbConfig || viewIndex === this.currentViewIndex) return;
@@ -1659,6 +1675,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
         this.renderResults(config, { viewport: "reset-top" });
         this.saveEmbeddedConfigInBackground();
       },
+      groupCollapse: this.groupCollapse,
+      getActiveGroupField: () => this.getActiveGroupField(this.config ?? config),
       setGroupRowLimit: (limit) => this.setGroupRowLimit(limit),
       setBoardSubgroupEnabled: (enabled) => {
         config.boardSubgroupEnabled = enabled;
@@ -2857,23 +2875,6 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     this.saveEmbeddedConfigInBackground();
   }
 
-  private isGroupCollapsed(config: ViewConfig | undefined, field: string, key: string): boolean {
-    if (!config) return false;
-    return (config.collapsedGroups?.[field] || []).includes(key);
-  }
-
-  private toggleGroupCollapsed(config: ViewConfig | undefined, field: string, key: string): void {
-    if (!config) return;
-    const current = new Set(config.collapsedGroups?.[field] || []);
-    if (current.has(key)) current.delete(key);
-    else current.add(key);
-    config.collapsedGroups = { ...(config.collapsedGroups || {}), [field]: Array.from(current) };
-    if (config.collapsedGroups[field].length === 0) delete config.collapsedGroups[field];
-    this.persistEmbeddedConfigLocally(config);
-    this.renderResults(config);
-    this.saveEmbeddedConfigInBackground();
-  }
-
   private expandGroup(config: ViewConfig | undefined, field: string, key: string, count: number): void {
     if (!config) return;
     setGroupExpandedCount(config, field, key, count);
@@ -3476,6 +3477,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   }
 
   private getRenderedSelectionRows(): RowData[] {
+    const windowRows = this.tableRenderer.windowSelectionRows();
+    if (windowRows) return windowRows;
     const rowByPath = new Map(this.rows.map((row) => [row.file.path, row]));
     const seen = new Set<string>();
     const selectors = [
@@ -3544,9 +3547,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     if (isHTMLElement(colBtn)) this.updateToolbarBadge(colBtn, Math.max(0, (config.schema.columns.length || 0) - state.hiddenColumns.size));
     const groupBtn = this.containerEl.querySelector(".db-group-btn");
     if (isHTMLElement(groupBtn)) {
-      const groupValue = config.viewType === "board"
-        ? config.boardGroupField || state.groupByField
-        : state.groupByField;
+      const groupValue = this.getActiveGroupField(config);
       groupBtn.toggleClass("is-active", Boolean(groupValue));
     }
     this.renderActiveViewControls(config);
@@ -4221,8 +4222,10 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     });
   }
 
-  /** Get row paths in the order they appear in the rendered table DOM */
+  /** Row order includes offscreen results, excluding collapsed and limited rows. */
   private getEmbedTableRowPaths(): string[] {
+    const windowPaths = this.tableRenderer.windowPaths();
+    if (windowPaths) return windowPaths;
     const paths: string[] = [];
     const seen = new Set<string>();
     this.containerEl.querySelectorAll<HTMLElement>("tr[data-note-database-row-path]").forEach((tr) => {

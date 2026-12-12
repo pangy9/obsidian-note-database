@@ -292,7 +292,13 @@ class InlineParser {
     }
     if (depth !== 0) return null;
     const parenClose = i;
-    const target = normalizeExplicitLinkTarget(s.slice(labelEnd + 2, parenClose));
+    const raw = s.slice(labelEnd + 2, parenClose).trim();
+    let target = normalizeExplicitLinkTarget(raw);
+    // Host-rendered links must be one literal destination, never Markdown or HTML.
+    if (!target && /^[a-z][a-z0-9+.-]*:[^\s<>\\]+$/i.test(raw)
+      && !/^(?:javascript|vbscript|data|blob|about):/i.test(raw)) {
+      target = { target: raw, external: true };
+    }
     if (!target) return null;
     return { labelStart: pos + 1, labelEnd, target, closeEnd: parenClose + 1 };
   }

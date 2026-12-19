@@ -172,7 +172,9 @@ export class SummaryRenderer {
     };
 
     addItem(
-      config?.viewType === "timeline" ? t("common.databaseTotal") : t("common.total"),
+      config?.viewType !== "chart" && (config?.pageSize || config?.groupRowLimit)
+        ? t("pagination.total")
+        : config?.viewType === "timeline" ? t("common.databaseTotal") : t("common.total"),
       String(rows.length)
     );
 

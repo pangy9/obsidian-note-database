@@ -167,6 +167,12 @@ const SAFE_BUILTIN_MAP = new Map<object, unknown>([
 	[Date, SAFE_DATE],
 ]);
 
+/** Inputs shared by repeated evaluations of one formula. */
+export interface FormulaRuntime {
+	now?: number;
+	random?: () => number;
+}
+
 /**
  * Replace a real built-in global with a safe facade:
  * - Math/JSON: null-prototype frozen objects (not callable, pure API).
@@ -174,7 +180,14 @@ const SAFE_BUILTIN_MAP = new Map<object, unknown>([
  *   whitelisted static properties.  assertSafeMemberKey blocks
  *   constructor/prototype/__proto__/__defineGetter__ at AST level.
  */
-export function createSafeBuiltin(original: object): unknown {
+export function createSafeBuiltin(original: object, runtime?: FormulaRuntime): unknown {
+	if (original === Math && runtime?.random) {
+		return Object.freeze(Object.assign(Object.create(null) as object, SAFE_MATH, { random: runtime.random }));
+	}
+	if (original === Date && runtime?.now !== undefined) {
+		const now = runtime.now;
+		return createCallableWrapper(() => new Date(now).toString(), { now: () => now, UTC: Date.UTC, parse: Date.parse });
+	}
 	const safe = SAFE_BUILTIN_MAP.get(original);
 	return safe ?? original;
 }
@@ -1095,6 +1108,10 @@ class ReturnSignal extends Error {
 	}
 }
 
+// Copy primitive arguments directly from an untouched list. Exposing an
+// object this way would bypass per-row isolation, so the list checks first.
+export const scalarSpread = Symbol("scalar arguments");
+
 function evalNode(node: ASTNode, scope: Record<string, unknown>): unknown {
 	switch (node.type) {
 		case "Literal":
@@ -1216,7 +1233,8 @@ function evalNode(node: ASTNode, scope: Record<string, unknown>): unknown {
 			const args: unknown[] = [];
 			for (const a of node.args) {
 				if (a.type === "Spread") {
-					args.push(...evalSpread(a.arg, scope));
+					const values = evalSpread(a.arg, scope) as unknown[] & { [scalarSpread]?: unknown[] };
+					args.push(...(values[scalarSpread] ?? values));
 				} else {
 					args.push(evalNode(a, scope));
 				}
@@ -1323,6 +1341,125 @@ function addValues(left: unknown, right: unknown): unknown {
 }
 
 // ─── Public API ────────────────────────────────────────────────
+
+/** Parse once for a batch, but use the regular interpreter on every call.
+ * Only static field reads and direct calls to approved built-ins qualify. */
+export function prepareScalarExpression(
+	expression: string,
+	isField: (name: string) => boolean,
+	isBuiltin: (name: string) => boolean,
+) {
+	const ast = new Parser(tokenize(expression)).parse();
+	const names = new Set<string>();
+	const globals = new Set<string>();
+	let needsRuntime = false;
+	function supported(node: ASTNode): boolean {
+		switch (node.type) {
+			case "Literal": return true;
+			case "Ident":
+				if (node.name === "pi" || node.name === "e") return true;
+				if (node.name === "today") {
+					needsRuntime = true;
+					return true;
+				}
+				names.add(node.name);
+				return isField(node.name);
+			case "Unary": case "Spread": return supported(node.arg);
+			case "Binary": return supported(node.left) && supported(node.right);
+			// A property read may be shared. Member calls are checked separately below.
+			case "Member": return supported(node.obj) && supported(node.prop);
+			case "Template": return node.parts.every(part => typeof part === "string" || supported(part));
+			case "Array": return node.elements.every(supported);
+			case "Cond": return supported(node.test) && supported(node.cons) && supported(node.alt);
+			case "Call": {
+				const target = node.callee;
+				if (target.type === "Member" && target.obj.type === "Ident" && target.obj.name === "Math"
+					&& target.prop.type === "Literal" && typeof target.prop.value === "string"
+					&& typeof SAFE_MATH[target.prop.value] === "function") {
+					globals.add("Math");
+					if (target.prop.value === "random") needsRuntime = true;
+					return node.args.every(supported);
+				}
+				// Only non-mutating reads with known callbacks can share a linked
+				// record. Arbitrary methods and user callbacks still require isolation.
+				if (target.type === "Member" && target.prop.type === "Literal" && typeof target.prop.value === "string") {
+					const method = target.prop.value;
+					if (/^(?:at|slice|includes|indexOf|join|trim|startsWith|endsWith|replace|toLowerCase|toUpperCase)$/.test(method)) {
+						return supported(target.obj) && node.args.every(supported);
+					}
+					const callback = node.args[0];
+					if ((method === "filter" || method === "map") && node.args.length === 1 && callback.type === "Ident"
+						&& /^(?:Boolean|String|Number)$/.test(callback.name)) {
+						globals.add(callback.name);
+						return supported(target.obj);
+					}
+				}
+				if (target.type !== "Ident") return false;
+				if (target.name === "field") {
+					const arg = node.args[0];
+					if (node.args.length !== 1) return false;
+					if (arg.type === "Literal" && typeof arg.value === "string" && isField(arg.value.trim())) return true;
+					// Dynamic fields use the complete scope but only read from it.
+					needsRuntime = true;
+					return supported(arg);
+				}
+				if (/^(?:Number|String|Boolean|isNaN|isFinite|parseFloat|parseInt)$/.test(target.name)) {
+					globals.add(target.name);
+					return node.args.every(supported);
+				}
+				if (/^(?:TODAY|now|NOW|daysFromNow|DAYSFROMNOW|rand|randBetween)$/.test(target.name)) {
+					needsRuntime = true;
+				}
+				return isBuiltin(target.name) && node.args.every(supported);
+			}
+			default: return false;
+		}
+	}
+	return supported(ast) ? { names, globals, needsRuntime, run: (scope: Record<string, unknown>) => evalNode(ast, scope) } : undefined;
+}
+
+/** Inspect the same syntax tree used for evaluation, without running it.
+ *  Static members are literals, even with optional chaining or brackets. */
+export function readsClockOrRandom(expression: string): boolean {
+	const volatileFunction = /^(?:field|TODAY|now|NOW|daysFromNow|DAYSFROMNOW|rand|randBetween)$/;
+	function reads(node: ASTNode, callable = false): boolean {
+		const visit = (child: ASTNode) => reads(child, callable);
+		switch (node.type) {
+			case "Literal": case "Regex": return false;
+			case "Ident": return /^(?:Date|Math|today)$/.test(node.name) || volatileFunction.test(node.name);
+			case "Member":
+				if (node.obj.type === "Ident" && node.prop.type === "Literal") {
+					if (node.obj.name === "Math") return node.prop.value === "random";
+					if (node.obj.name === "Date") return node.prop.value === "now";
+				}
+				return visit(node.obj) || visit(node.prop);
+			case "Call": {
+				// field() falls back to built-ins when a property is missing.
+				// "today" is a value. Other built-ins become volatile when called.
+				const { callee, args } = node;
+				if (callee.type === "Ident" && callee.name === "field") {
+					// A dynamic name can select today without spelling it out.
+					if (args[0]?.type !== "Literal") return true;
+					const key = String(args[0].value).trim();
+					if (key === "today" || (callable && volatileFunction.test(key))) return true;
+					return args.some(visit);
+				}
+				// A member call such as array.map can invoke its arguments.
+				const callback = callee.type === "Member" && !(callee.obj.type === "Ident" && callee.obj.name === "Math");
+				return reads(callee, true) || args.some(arg => reads(arg, callable || callback));
+			}
+			case "Binary": return visit(node.left) || visit(node.right);
+			case "Unary": case "Spread": return visit(node.arg);
+			case "If": case "Cond": return visit(node.test) || visit(node.cons) || (!!node.alt && visit(node.alt));
+			case "Array": return node.elements.some(visit);
+			case "Object": return node.props.some(p => (typeof p.key !== "string" && visit(p.key)) || visit(p.value));
+			case "Template": return node.parts.some(p => typeof p !== "string" && visit(p));
+			case "Arrow": return visit(node.body);
+			case "Return": return visit(node.value);
+		}
+	}
+	return reads(new Parser(tokenize(expression)).parse());
+}
 
 export interface SafeEvalOptions {
 	/**

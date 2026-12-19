@@ -9,6 +9,7 @@ import { t } from "../../i18n";
 import { CalendarTimelineToolbarRenderer } from "../CalendarTimelineToolbarRenderer";
 import { CalendarToolbarRenderer } from "../CalendarToolbarRenderer";
 import { ChartToolbarRenderer } from "../ChartToolbarRenderer";
+import { renderPageSizeSetting } from "../PageSizeSetting";
 import { closeDropdownForRoot } from "../DropdownField";
 import { createSettingsSample } from "../SettingsFoldingPreview";
 import { ViewConfigPanelRenderer } from "../ViewConfigPanelRenderer";
@@ -182,6 +183,10 @@ export class NewViewDefaultsModal extends Modal {
             ...actions, app: this.app, onDatabaseChange: onChange,
             creationDefaultsScope: group === "database" ? "database" : "view",
           })!;
+    // Specialized previews use their own toolbar instead of the view panel.
+    if (group === "calendar" || group === "timeline" || group === "chart") {
+      renderPageSizeSetting(panel, view, actions);
+    }
     keepEditableDefaults(panel, new Set(keys));
     this.body.replaceChildren(panel);
     for (const row of panel.querySelectorAll<HTMLElement>("[data-creation-default]")) {
@@ -200,7 +205,7 @@ export class NewViewDefaultsModal extends Modal {
     if (this.group === "database" || this.group === "shared") return;
     for (const row of panel.querySelectorAll<HTMLElement>("[data-creation-default]")) {
       const key = row.dataset.creationDefault as CreationDefaultKey;
-      if (!isSharedDefault(key)) continue;
+      if (!isSharedDefault(key) || (key === "pageSize" && this.group === "chart")) continue;
       row.parentElement?.querySelector(`[data-default-inheritance="${key}"]`)?.remove();
       const hint = panel.ownerDocument.createElement("div");
       hint.className = "db-creation-default-inheritance";

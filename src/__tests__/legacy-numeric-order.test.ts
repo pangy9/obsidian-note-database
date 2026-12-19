@@ -5,7 +5,6 @@ import { ViewStateStore } from "../views/ViewStateStore";
 
 vi.mock("obsidian", () => ({ TFile: class {} }));
 vi.mock("../data/FileFieldObsidian", () => ({ getRowFileFieldValue: () => undefined }));
-vi.mock("../data/ComputedEvaluator", () => ({ evaluateComputedFields: () => ({}) }));
 
 it("keeps numeric behavior for a saved greater-than filter after number to text conversion", () => {
   const config: ViewConfig = { name: "Old", sourceFolder: "", schema: {

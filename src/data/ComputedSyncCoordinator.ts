@@ -2,103 +2,112 @@ export interface ComputedSyncTarget {
   path: string;
 }
 
+/** A database request covers all rows, including changes already in flight. */
+export type ComputedSyncRequest = "database" | ReadonlySet<string>;
+
 export interface ComputedSyncCoordinatorDeps<C, T extends ComputedSyncTarget = ComputedSyncTarget> {
   listTargets(): T[];
-  isRelevant(target: T, change: C): boolean;
-  syncTarget(path: string, shouldContinue: () => boolean): Promise<void>;
+  selectRows(target: T, changes: readonly C[]): ComputedSyncRequest;
+  syncTarget(path: string, shouldContinue: () => boolean, rows: ComputedSyncRequest, depth: number): Promise<void>;
   setTimer(callback: () => void, delay: number): number;
   clearTimer(timer: number): void;
   onError?(path: string, error: unknown): void;
   delayMs?: number;
 }
 
-/**
- * Plugin-wide computed persistence scheduler. A database path can occur only once
- * in the pending set, regardless of how many Dashboard/Embedded views observed the
- * same change. Runtime evaluation remains injected so this state machine is testable
- * without Obsidian.
- */
+/** One queue for full and embedded views. Keep paths, never record snapshots, during debounce. */
 export class ComputedSyncCoordinator<C, T extends ComputedSyncTarget = ComputedSyncTarget> {
-  private readonly pending = new Set<string>();
+  private readonly pending = new Map<string, { rows: ComputedSyncRequest; depth: number; revisit?: number }>();
+  // After a failed batch, repair on the next relevant edit without an automatic retry loop.
+  private readonly needsFullSync = new Set<string>();
   private timer: number | null = null;
   private running = false;
+  private activePath?: string;
   private destroyed = false;
-  private generation = 0;
-  private readonly targetVersions = new Map<string, number>();
 
   constructor(private readonly deps: ComputedSyncCoordinatorDeps<C, T>) {}
 
-  requestChanges(changes: readonly C[]): void {
-    if (this.destroyed || changes.length === 0) return;
-    for (const target of this.deps.listTargets()) {
-      if (changes.some((change) => this.deps.isRelevant(target, change))) {
-        // A running sync may have captured records/config before this change.
-        // Invalidate it before queueing the fresh pass so it cannot write stale results.
-        this.invalidatePath(target.path);
-        this.pending.add(target.path);
+  requestChanges(changes: readonly C[], depth = 0, affectedFiles = 1): void {
+    if (this.destroyed || !changes.length) return;
+    let queued = false;
+    const targets = this.deps.listTargets();
+    // An acyclic chain may visit every affected file in each database.
+    // Bound feedback without assuming the batch shrinks on every pass.
+    if (depth > targets.length * affectedFiles) return;
+    for (const target of targets) {
+      const changed = this.deps.selectRows(target, changes);
+      if (changed !== "database" && !changed.size) continue;
+      const work = this.pending.get(target.path);
+      if (depth && work && this.activePath === target.path) {
+        // Do not interrupt a long write with its own disk reconciliation.
+        work.revisit = Math.min(work.revisit ?? depth, depth);
+        continue;
       }
+      const previous = work?.rows;
+      const rows = work?.revisit || previous === "database" || changed === "database" || this.needsFullSync.has(target.path)
+        ? "database" : new Set([...(previous ?? []), ...changed]);
+      this.pending.set(target.path, { rows, depth: Math.min(work?.depth ?? depth, depth) });
+      queued = true;
     }
-    this.schedule();
+    if (queued) this.schedule();
   }
 
   requestAll(): void {
     if (this.destroyed) return;
-    for (const target of this.deps.listTargets()) {
-      // requestAll can be triggered by a config mutation that has no path.
-      // Treat it like the path-specific requests: an in-flight run may hold an
-      // obsolete config/record snapshot, so stop it before queueing the fresh pass.
-      this.invalidatePath(target.path);
-      this.pending.add(target.path);
-    }
+    this.pending.clear();
+    this.needsFullSync.clear();
+    for (const target of this.deps.listTargets()) this.pending.set(target.path, { rows: "database", depth: 0 });
     this.schedule();
   }
 
   requestPath(path: string): void {
     if (this.destroyed || !path) return;
     this.invalidatePath(path);
-    if (!this.deps.listTargets().some((target) => target.path === path)) return;
-    this.pending.add(path);
+    if (!this.deps.listTargets().some(target => target.path === path)) return;
+    this.pending.set(path, { rows: "database", depth: 0 });
     this.schedule();
   }
 
   async flushNow(): Promise<void> {
-    if (this.destroyed || this.running || this.pending.size === 0) return;
+    if (this.destroyed || this.running || !this.pending.size) return;
     this.clearScheduledTimer();
-    const paths = Array.from(this.pending);
-    this.pending.clear();
-    const generation = this.generation;
-    const currentPaths = new Set(this.deps.listTargets().map((target) => target.path));
     this.running = true;
     try {
-      for (const path of paths) {
-        if (!currentPaths.has(path) || !this.shouldContinue(generation)) continue;
-        const targetVersion = this.targetVersions.get(path);
+      for (const [path, work] of Array.from(this.pending)) {
+        // New changes replace the work object and merge its paths. Only the
+        // exact batch we started can write or remove itself on completion.
+        const active = () => this.pending.get(path) === work;
+        if (!active()) continue;
         try {
-          await this.deps.syncTarget(
-            path,
-            () => this.shouldContinue(generation, path, targetVersion)
-          );
+          this.activePath = path;
+          await this.deps.syncTarget(path, active, work.rows, work.depth);
+          if (active()) this.needsFullSync.delete(path);
         } catch (error) {
+          if (active()) this.needsFullSync.add(path);
           this.deps.onError?.(path, error);
+        } finally {
+          this.activePath = undefined;
+          if (active()) {
+            if (work.revisit) this.pending.set(path, { rows: "database", depth: work.revisit });
+            else this.pending.delete(path);
+          }
         }
       }
     } finally {
       this.running = false;
-      if (this.pending.size > 0) this.schedule();
+      this.schedule();
     }
   }
 
   destroy(): void {
-    if (this.destroyed) return;
     this.destroyed = true;
-    this.generation += 1;
     this.pending.clear();
-    this.targetVersions.clear();
+    this.needsFullSync.clear();
     this.clearScheduledTimer();
   }
 
   private schedule(): void {
-    if (this.destroyed || this.running || this.pending.size === 0) return;
+    if (this.destroyed || this.running || !this.pending.size) return;
     this.clearScheduledTimer();
     this.timer = this.deps.setTimer(() => {
       this.timer = null;
@@ -106,10 +115,8 @@ export class ComputedSyncCoordinator<C, T extends ComputedSyncTarget = ComputedS
     }, this.deps.delayMs ?? 5000);
   }
 
-  /** Cancel an in-flight target before its next write without affecting other databases. */
   invalidatePath(path: string): void {
-    if (this.destroyed || !path) return;
-    this.targetVersions.set(path, (this.targetVersions.get(path) || 0) + 1);
+    this.needsFullSync.delete(path);
     this.pending.delete(path);
   }
 
@@ -117,11 +124,5 @@ export class ComputedSyncCoordinator<C, T extends ComputedSyncTarget = ComputedS
     if (this.timer === null) return;
     this.deps.clearTimer(this.timer);
     this.timer = null;
-  }
-
-  private shouldContinue(generation: number, path?: string, targetVersion?: number): boolean {
-    return !this.destroyed &&
-      this.generation === generation &&
-      (path == null || this.targetVersions.get(path) === targetVersion);
   }
 }

@@ -1,3 +1,4 @@
+import type { ViewPagination } from "./ViewPagination";
 import { renderRecordButton, type RunRecordButton } from "./RecordButtonRenderer";
 import { App, Menu, setIcon, setTooltip } from "obsidian";
 import { isObsidianTagsKey, resolveOptionDisplay, toBooleanValue, toMultiSelectValuesForKey } from "../data/ColumnTypes";
@@ -28,7 +29,7 @@ import { renderRating, renderProgress, renderProgressRing } from "./NumberDispla
 import { renderRelationValue } from "./RelationValueRenderer";
 import { renderInlineMarkdown, resolveInlineImageSrc, valueToTooltip } from "./InlineMarkdownRenderer";
 import { clampCardFieldWidth, getFieldWidth } from "./ColumnWidth";
-import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { bindGroupToggle, renderGroupCount, renderGroupExpandControls } from "./GroupExpandControls";
 import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { isSameBoardGroup, resolveBoardCardDropIntent, resolveBoardColumnByPoint, resolveBoardContainerDropOrder, type BoardDropCandidate } from "../data/BoardContainerDrop";
 import { resolveTitleFieldDisplay } from "../data/TitleFieldDisplay";
@@ -54,6 +55,7 @@ export interface BoardSubgroup {
 }
 
 export interface BoardRendererActions {
+  page?: ViewPagination;
   /** U1-REL-1：relation 列状态判定所需目标库条目集合（缺省仅做 missing 检测）。 */
   getRelationScopePaths?(col: ColumnDef): ReadonlySet<string> | undefined;
   openRow(row: RowData): void;
@@ -319,6 +321,21 @@ export class BoardRenderer {
     const header = column.createDiv({ cls: "db-board-column-header" });
     const columnCollapsed = this.actions.groupCollapse.isCollapsed(groupField, group.key);
     column.toggleClass("is-collapsed", columnCollapsed);
+    const subgroupPages = subgroupField && group.subgroups?.length && !columnCollapsed
+      ? group.subgroups.map(subgroup => ({
+          subgroup,
+          rows: this.groupRows(config, subgroupField, subgroup),
+        })) : [];
+    // A multi-select record can appear in several subgroups. Count it once
+    // in the parent, preserving the original order for custom summaries.
+    let displayed: RowData[];
+    if (subgroupPages.length) {
+      const paths = new Set<string>();
+      for (const page of subgroupPages) for (const row of page.rows) paths.add(row.file.path);
+      displayed = group.rows.filter(row => paths.has(row.file.path));
+    } else {
+      displayed = columnCollapsed ? [] : this.groupRows(config, groupField, group);
+    }
     if (this.canReorderGroups() && !this.isPhoneLayout()) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
@@ -336,17 +353,18 @@ export class BoardRenderer {
     bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, columnCollapsed);
     if (!this.actions.isReadOnly) {
       const checkbox = header.createEl("input", { cls: "db-board-column-checkbox", attr: { type: "checkbox" } });
-      checkbox.checked = this.actions.areAllRowsSelected(group.rows);
-      checkbox.indeterminate = group.rows.some((row) => this.actions.isRowSelected(row)) && !checkbox.checked;
+      checkbox.disabled = !displayed.length;
+      checkbox.checked = this.actions.areAllRowsSelected(displayed);
+      checkbox.indeterminate = displayed.some((row) => this.actions.isRowSelected(row)) && !checkbox.checked;
       checkbox.onclick = (event) => event.stopPropagation();
-      checkbox.onchange = () => this.actions.toggleRowsSelected(group.rows, checkbox.checked);
+      checkbox.onchange = () => this.actions.toggleRowsSelected(displayed, checkbox.checked);
     }
     const headerText = header.createDiv({ cls: "db-board-header-text" });
     renderGroupLabel(headerText, config, groupField, group.key, "db-board-column-title");
-    headerText.createSpan({ cls: "db-board-count", text: String(group.count) });
-    if (config.summaryRules?.length) {
+    renderGroupCount(headerText, "db-board-count", config, displayed.length, group.count);
+    if (displayed.length && config.summaryRules?.length) {
       const summaries = headerText.createSpan({ cls: "db-board-header-summaries" });
-      this.actions.renderGroupSummaries?.(summaries, group.rows, config);
+      this.actions.renderGroupSummaries?.(summaries, displayed, config);
     }
     if (!this.isPhoneLayout()) {
       const resizeHandle = column.createDiv({ cls: "db-board-column-resize-handle" });
@@ -356,15 +374,14 @@ export class BoardRenderer {
 
     if (subgroupField && group.subgroups?.length) {
       const subgroups = column.createDiv({ cls: "db-board-subgroups" });
-      for (const subgroup of group.subgroups) {
-        this.renderSubgroup(subgroups, config, groups, group, subgroup, groupField, subgroupField);
+      for (const { subgroup, rows } of subgroupPages) {
+        this.renderSubgroup(subgroups, config, groups, group, subgroup, groupField, subgroupField, rows);
       }
       return;
     }
 
     const cards = this.createCardsContainer(column, config, group, groupField);
-    const visibleCount = getGroupVisibleCount(config, groupField, group.key, group.rows.length);
-    for (const row of group.rows.slice(0, visibleCount)) {
+    for (const row of displayed) {
       this.renderCard(cards, config, groups, group, row, groupField, undefined, undefined, group.rows);
     }
     renderGroupExpandControls(cards, config, groupField, group.key, group.rows.length, this.actions);
@@ -385,7 +402,8 @@ export class BoardRenderer {
     group: BoardGroup,
     subgroup: BoardSubgroup,
     groupField: string,
-    subgroupField: string
+    subgroupField: string,
+    displayed: RowData[]
   ): void {
     const section = parent.createDiv({ cls: "db-board-subgroup" });
     const header = section.createDiv({ cls: "db-board-subgroup-header" });
@@ -399,23 +417,23 @@ export class BoardRenderer {
     bindGroupToggle(toggle, this.actions.groupCollapse, subgroupField, subgroup.key, collapsed);
     if (!this.actions.isReadOnly) {
       const checkbox = header.createEl("input", { cls: "db-board-subgroup-checkbox", attr: { type: "checkbox" } });
-      checkbox.checked = this.actions.areAllRowsSelected(subgroup.rows);
-      checkbox.indeterminate = subgroup.rows.some((row) => this.actions.isRowSelected(row)) && !checkbox.checked;
+      checkbox.disabled = !displayed.length;
+      checkbox.checked = this.actions.areAllRowsSelected(displayed);
+      checkbox.indeterminate = displayed.some((row) => this.actions.isRowSelected(row)) && !checkbox.checked;
       checkbox.onclick = (event) => event.stopPropagation();
-      checkbox.onchange = () => this.actions.toggleRowsSelected(subgroup.rows, checkbox.checked);
+      checkbox.onchange = () => this.actions.toggleRowsSelected(displayed, checkbox.checked);
     }
     const headerText = header.createDiv({ cls: "db-board-header-text" });
     renderGroupLabel(headerText, config, subgroupField, subgroup.key, "db-board-subgroup-title");
-    headerText.createSpan({ cls: "db-board-subgroup-count", text: String(subgroup.count) });
-    if (config.summaryRules?.length) {
+    renderGroupCount(headerText, "db-board-subgroup-count", config, displayed.length, subgroup.count);
+    if (displayed.length && config.summaryRules?.length) {
       const summaries = headerText.createSpan({ cls: "db-board-header-summaries" });
-      this.actions.renderGroupSummaries?.(summaries, subgroup.rows, config);
+      this.actions.renderGroupSummaries?.(summaries, displayed, config);
     }
     if (collapsed) return;
 
     const cards = this.createCardsContainer(section, config, group, groupField, subgroupField, subgroup);
-    const visibleCount = getGroupVisibleCount(config, subgroupField, subgroup.key, subgroup.rows.length);
-    for (const row of subgroup.rows.slice(0, visibleCount)) {
+    for (const row of displayed) {
       this.renderCard(cards, config, groups, group, row, groupField, subgroupField, subgroup.key, subgroup.rows);
     }
     renderGroupExpandControls(cards, config, subgroupField, subgroup.key, subgroup.rows.length, this.actions);
@@ -427,6 +445,13 @@ export class BoardRenderer {
           () => this.createEntryNearEnd({ [groupField]: group.key || "", [subgroupField]: subgroup.key || "" }, subgroup.rows);
       }
     }
+  }
+
+  private groupRows(config: ViewConfig, field: string, group: BoardSubgroup): RowData[] {
+    if (this.actions.groupCollapse.isCollapsed(field, group.key)) return [];
+    const count = getGroupVisibleCount(config, field, group.key, group.rows.length);
+    const rows = group.rows.slice(0, count);
+    return this.actions.page?.take(rows, { field, key: group.key, rows: group.rows }) ?? rows;
   }
 
   private createCardsContainer(
@@ -621,7 +646,7 @@ export class BoardRenderer {
       });
       markNoteHoverLink(titleEl, row.file.path, row.file.path);
       if (title.isFileTitle) {
-        renderStackedFileTitle(titleEl, getFileTitleDisplay(row, Array.from(this.rowByPath.values())), true);
+        renderStackedFileTitle(titleEl, getFileTitleDisplay(row), true);
         if (!this.actions.isReadOnly && this.actions.editFileName) {
           titleEl.addClass("db-editable-cell");
           setFieldTooltip(titleEl, row.file.path, t("cell.doubleClickRename"));
@@ -1001,7 +1026,7 @@ export class BoardRenderer {
   }
 
   private getCellValue(row: RowData, col: ColumnDef): unknown {
-    if (col.key === "file.name") return getFileTitleDisplay(row, Array.from(this.rowByPath.values())).displayPath;
+    if (col.key === "file.name") return getFileTitleDisplay(row).displayPath;
     if (isFileFieldKey(col.key)) return getRowFileFieldValue(row, col.key);
     if (col.type === "computed" || col.type === "rollup") {
       return row.computed[col.type === "computed" ? col.computedKey || col.key : col.key];

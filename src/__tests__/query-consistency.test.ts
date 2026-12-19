@@ -8,7 +8,6 @@ import type { ColumnDef, ComputedFieldDef, RowData, ViewConfig } from "../data/t
 import { ViewStateStore } from "../views/ViewStateStore";
 vi.mock("obsidian", () => ({ TFile: class {} }));
 vi.mock("../data/FileFieldObsidian", () => ({ getRowFileFieldValue: (r: RowData, k: string) => k === "file.name" ? r.file.name : undefined }));
-vi.mock("../data/ComputedEvaluator", () => ({ evaluateComputedFields: () => ({}) }));
 setLocale("en");
 const engine = new QueryEngine();
 const row = (value: unknown, path = String(value)): RowData => ({ file: { path, name: path, basename: path } as RowData["file"], frontmatter: { value }, computed: {} });
@@ -71,4 +70,37 @@ it("preserves literal legacy text filters when a field is now a checkbox", () =>
   const cols = [column("checkbox")];
   expect(engine.applyFilters(rows, [{ field: "value", op: "contains", value: "yes" }], "and", cols)).toEqual([checked]);
   expect(engine.applyFilters(rows, [{ field: "value", op: "eq", value: "true" }], "and", cols)).toEqual([checked, differentlySpelled]);
+});
+
+describe("explicit empty sort position", () => {
+  it.each(["asc", "desc"] as const)("orders blanks independently of %s and uses secondary keys", direction => {
+    const rows = [row(0, "zero"), row(null, "c"), row(-4, "negative"), row("", "b"), row("  ", "d"), row(3, "positive"), row(0, "a")];
+    delete rows[6].frontmatter.value;
+    const filled = direction === "asc" ? ["negative", "zero", "positive"] : ["positive", "zero", "negative"];
+    const empty = ["a", "b", "c", "d"];
+    for (const emptyPosition of ["first", "last"] as const) {
+      const sorted = engine.sortByRules(rows, [column("number")], [
+        { field: "value", direction, emptyPosition }, { field: "file.name", direction: "asc" },
+      ]);
+      expect(sorted.map(r => r.file.name)).toEqual(emptyPosition === "first" ? [...empty, ...filled] : [...filled, ...empty]);
+    }
+  });
+
+  it.each(["checkbox", "date", "select", "status", "multi-select", "text"] as const)(
+    "keeps nonempty %s values separate from missing values", type => {
+      const value = type === "checkbox" ? false : type === "multi-select" ? ["A"] : type === "date" ? "2025-03-04" : "A";
+      const blank = row(type === "multi-select" ? [] : null), present = row(value);
+      expect(engine.sortByRules([blank, present], [column(type)], [
+        { field: "value", direction: "asc", emptyPosition: "last" },
+      ])).toEqual([present, blank]);
+    }
+  );
+
+  it("uses the computed value, preserves the old automatic order for existing rules", () => {
+    const a = row(null), b = row(0), c = row(-1);
+    expect(engine.sortByRules([a, b, c], [column("number")], [{field: "value", direction: "asc"}])).toEqual([c,a,b]);
+    a.computed.value = 10;
+    b.computed.value = null;
+    expect(engine.sortByRules([a, b], [column("number")], [{field: "value", direction: "desc", emptyPosition: "first"}])).toEqual([b,a]);
+  });
 });

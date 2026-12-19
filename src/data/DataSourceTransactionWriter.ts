@@ -1,5 +1,5 @@
 import { holdReminderReads } from "./ReminderReadBarrier";
-import type { DataSource, ViewConfigMutation } from "./DataSource";
+import type { DataSource, TransactionFiles, ViewConfigMutation } from "./DataSource";
 import type { DatabaseConfig } from "./types";
 import type { ColumnKeyRename, TransactionWriter, FrontmatterKeySnapshot, FrontmatterWrite } from "./RenameTransaction";
 
@@ -13,19 +13,21 @@ import type { ColumnKeyRename, TransactionWriter, FrontmatterKeySnapshot, Frontm
  *     rememberViewDefConfig(raw casNext) + peer notify，post-commit hook 隔离异常）
  *
  * 两端都满足 writer 契约：resolve=已落盘、reject=未写入；同 path 经 enqueueWrite 串行。
- * adapter 本身是无状态转发，行为由 DataSource 保证（B1.7 生产故障注入端到端验证）。
+ * 正向步骤和补偿共享文件身份，避免同路径重建后误写新文件。
  */
 export class DataSourceTransactionWriter implements TransactionWriter {
   constructor(
     private readonly dataSource: DataSource,
     private readonly assertWritable?: () => void,
     private readonly renameReferences?: (rename: ColumnKeyRename) => Promise<void>,
+    private readonly transaction: TransactionFiles = { files: new Map(), compensating: false },
   ) {}
 
   holdReads(): () => void { return holdReminderReads(this.dataSource); }
 
   forCompensation(): TransactionWriter {
-    return new DataSourceTransactionWriter(this.dataSource, undefined, this.renameReferences);
+    return new DataSourceTransactionWriter(this.dataSource, undefined, this.renameReferences,
+      { files: this.transaction.files, compensating: true });
   }
 
   async patchColumnKeyReferences(rename: ColumnKeyRename): Promise<void> {
@@ -39,7 +41,7 @@ export class DataSourceTransactionWriter implements TransactionWriter {
     writes: Record<string, FrontmatterWrite>
   ): Promise<void> {
     this.assertWritable?.();
-    await this.dataSource.patchFrontmatter(path, expect, writes, this.assertWritable);
+    await this.dataSource.patchFrontmatter(path, expect, writes, this.assertWritable, this.transaction);
   }
 
   async patchConfig(
@@ -56,7 +58,8 @@ export class DataSourceTransactionWriter implements TransactionWriter {
       casNext,
       typedNext as DatabaseConfig | undefined,
       mutation as ViewConfigMutation | undefined,
-      this.assertWritable
+      this.assertWritable,
+      this.transaction
     );
   }
 }

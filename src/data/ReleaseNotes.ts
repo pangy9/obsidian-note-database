@@ -11,6 +11,14 @@ export const RELEASE_NOTES: ReadonlyArray<{
   notes: Record<Exclude<ReleaseNotesLocale, "system">, string>;
 }> = [
   {
+    version: "1.3.6",
+    notes: {
+      "en": "## What's new in 1.3.6\n\n- **Load in batches** Choose how many records to load at a time under Display and loading. Select Load more to continue. Overall totals include all matches, while group totals include only displayed records. You can also set a default for new views.\n- **Sort empty values** Each sort rule can put empty values and notes with a missing property first or last. Auto keeps the existing sort order.\n- **Faster formulas** Editing one note recalculates just that note when the formula depends only on its own properties. Cross-note formulas and rollups still update affected results.\n- **Sync and saving** Note Database rechecks database definitions after sync and pauses affected writes when a definition is incomplete. This helps prevent older settings from overwriting newer changes.\n\nEverything remains local Markdown in your vault.",
+      "zh-CN": "## 1.3.6 更新内容\n\n- **分批加载**　在「显示与加载」中设置每次加载条数，点击「加载更多」继续浏览。顶部汇总全部匹配记录，组内只汇总已显示的记录。也可为新视图设置默认条数。\n- **空值排序**　每条排序规则都可以把空值和缺少该属性的笔记放在最前或最后。默认的「自动」沿用原有排序方式。\n- **公式计算**　只修改一篇笔记时，能独立计算的公式只重算这篇笔记。涉及其他笔记或关联汇总时，仍会更新受影响的结果。\n- **同步与保存**　同步后重新识别数据库。遇到不完整的数据库配置时暂停相关写入，减少旧配置覆盖新修改的风险。\n\n所有记录仍保存在 vault 内的本地 Markdown 文件中。",
+      "zh-TW": "## 1.3.6 更新內容\n\n- **分批載入**　在「顯示與載入」中設定每次載入筆數，點選「載入更多」繼續瀏覽。頂部彙總全部符合的記錄，群組內只彙總已顯示的記錄。也可為新檢視設定預設筆數。\n- **空值排序**　每條排序規則都可以將空值和缺少該屬性的筆記排在最前或最後。預設的「自動」沿用原有排序方式。\n- **公式計算**　只修改一篇筆記時，可獨立計算的公式只重新計算這篇筆記。涉及其他筆記或關聯彙總時，仍會更新受影響的結果。\n- **同步與儲存**　同步後重新辨識資料庫。遇到不完整的資料庫設定時暫停相關寫入，降低舊設定覆蓋新修改的風險。\n\n所有記錄仍儲存在 vault 內的本機 Markdown 檔案中。",
+    },
+  },
+  {
     version: "1.3.5",
     notes: {
       "en": "## What's new in 1.3.5\n\n- **Expand or collapse all groups** from the grouping menu. You can also hold Alt (Option on Mac) and click a group arrow to expand or collapse all groups at that level. Board columns and subgroups work independently.\n- **Hide toolbar counts** by turning off “Show toolbar counts” in the plugin settings. This hides the counts for filters, sorts, and visible properties. Pending refresh indicators stay visible.\n- **Large tables and PDFs** load more smoothly together, including when embedded in the same note. Large tables render rows near the viewport first. Selecting and copying across screens still includes the entire range.\n- **Open app links** in inline Markdown fields to view a Zotero item, jump to an Obsidian note, or compose an email. You can still double-click a table cell to edit it.\n\nEverything remains local Markdown in your vault.",

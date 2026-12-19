@@ -1,10 +1,11 @@
+import type { ViewPagination } from "./ViewPagination";
 import { TimelinePanPositionStore, timelinePanPositionKey } from "./TimelinePanPositionStore";
 import { getTimelineJumpVisibility, getTimelinePanBufferUnits, getTimelinePanVisibleRange, getTimelineScaleAnchor, normalizeTimelinePanOffset, resolveTimelinePanRecenter, shiftTimelinePanAnchor } from "../data/TimelinePan";
 import { App, Menu, setIcon, setTooltip } from "obsidian";
 import { formatCalendarTime, getCalendarSlotDuration } from "../data/CalendarLayoutModel";
 import { isExplicitlySorted } from "../data/ManualOrder";
 import { CalendarTitleParts, buildTimelineAxisBands, formatCalendarTitleParts } from "../data/CalendarTitleFormatter";
-import { buildCalendarMonthModel, buildTimelineModel, buildTimelineTicks, CalendarTimelineEvent, getDefaultEventDateField, getTimelineAnchor, getTimelineNavigationShiftUnits, getTimelineShortNavigationShiftUnits, getTimelineTitleWindow, getTimelineViewportContentWidth, getTimelineViewportStartAnchor, getTimelineViewportWindow, normalizeTimelineDayScale, resolveEventAbsoluteScale, resolveTimelineJumpAnchor, resolveTimelineReorderNeighbors, resolveTimelineUnitWidth, resolveTimelineViewportUnitCount, resolveTimelineViewportUnitSpan, shiftCalendarMonth, TimelineUnit, UNCATEGORIZED_TIMELINE_LANE } from "../data/CalendarTimelineModel";
+import { buildCalendarMonthModel, buildTimelineModel, buildTimelineTicks, CalendarTimelineEvent, getDefaultEventDateField, getTimelineAnchor, getTimelineNavigationShiftUnits, getTimelineShortNavigationShiftUnits, getTimelineTitleWindow, getTimelineViewportContentWidth, getTimelineViewportStartAnchor, getTimelineViewportWindow, normalizeTimelineDayScale, resolveEventAbsoluteScale, resolveTimelineJumpAnchor, resolveTimelineReorderNeighbors, resolveTimelineUnitWidth, resolveTimelineViewportUnitCount, resolveTimelineViewportUnitSpan, shiftCalendarMonth, type TimelineLaneModel, TimelineUnit, UNCATEGORIZED_TIMELINE_LANE } from "../data/CalendarTimelineModel";
 import {
   CALENDAR_TIME_SNAP_MINUTES,
   MINUTES_PER_DAY,
@@ -26,7 +27,7 @@ import { getEffectiveLocale, t } from "../i18n";
 import { openDropdownMenu } from "./DropdownField";
 import { isElement } from "./DomGuards";
 import { buildMiniCalendarEventIndex, MiniCalendarMode, renderMiniCalendar } from "./CalendarMiniCalendarRenderer";
-import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { bindGroupToggle, renderGroupCount, renderGroupExpandControls } from "./GroupExpandControls";
 import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { markNoteHoverLink } from "./HoverLinkPreview";
 import { promptMoveToPosition } from "./modals/MoveToPositionModal";
@@ -120,6 +121,7 @@ export function getTimelineTodayPositionStyle(
 }
 
 export interface CalendarTimelineRendererActions {
+  page?: ViewPagination;
   app?: App;
   openRow(row: RowData): void;
   openRecordDetail?(anchorEl: HTMLElement, row: RowData): void;
@@ -244,6 +246,9 @@ export class CalendarTimelineRenderer {
   renderTimeline(container: HTMLElement, config: ViewConfig, rows: RowData[], panRepaint = false, preserveFocus = false): void {
     const previousRoot = this.timelineRoot?.parentElement === container ? this.timelineRoot : null;
     const reusableRoot = panRepaint ? previousRoot : null;
+    // Panning can rebuild lanes without a host refresh.
+    reusableRoot?.querySelector(":scope > .db-view-page")?.remove();
+    this.actions.page?.restart();
     this.clearTimelinePanListeners();
     const active = (panRepaint || preserveFocus) ? container.ownerDocument.activeElement : null;
     const focusKey = active && previousRoot?.contains(active)
@@ -411,7 +416,14 @@ export class CalendarTimelineRenderer {
       const groupEl = body.createDiv({ cls: "db-timeline-group" });
       // group 自身也带 lane key，使拖拽能解析折叠分组（折叠时无 .db-timeline-events 子元素）。
       groupEl.setAttribute("data-timeline-lane-key", lane.key);
-      const collapsed = hasGroupField ? this.renderTimelineGroupHeader(groupEl, config, lane) : false;
+      const collapsed = hasGroupField && this.isTimelineGroupCollapsed(config, this.getTimelineCollapseField(config), lane.key);
+      const limitCount = hasGroupField && config.timelineGroupField
+        ? getGroupVisibleCount(config, config.timelineGroupField, lane.key, lane.events.length)
+        : lane.events.length;
+      const candidates = collapsed ? [] : limitCount < lane.events.length ? lane.events.slice(0, limitCount) : lane.events;
+      const renderedEvents = this.actions.page?.take(candidates, config.timelineGroupField
+        ? { field: config.timelineGroupField, key: lane.key, rows: lane.events } : undefined) ?? candidates;
+      if (hasGroupField) this.renderTimelineGroupHeader(groupEl, config, lane, renderedEvents, collapsed);
       if (collapsed) {
         groupEl.addClass("is-collapsed");
         continue;
@@ -422,16 +434,11 @@ export class CalendarTimelineRenderer {
       const visible = model.scale === "day"
         ? this.getTimelineVisibleMinutes(config, { ...model, totalUnits: Math.max(1, renderUnitSpan ?? model.totalUnits) })
         : { startMinutes: 0, endMinutes: Math.max(1, renderUnitSpan ?? model.totalUnits) * MINUTES_PER_DAY };
-      const limitCount = hasGroupField && config.timelineGroupField
-        ? getGroupVisibleCount(config, config.timelineGroupField, lane.key, lane.events.length)
-        : lane.events.length;
-      const renderedEvents = limitCount < lane.events.length ? lane.events.slice(0, limitCount) : lane.events;
-      // 限流时 lane 高度只算可见事件的最高行，缩短 lane、让后续分组顶上（不留垂直空隙）。
-      const laneRowCount = limitCount < lane.events.length
-        ? renderedEvents.reduce((max, e) => Math.max(max, e.timelineRow || 1), 1)
-        : lane.rowCount;
-      events.style.setProperty("--db-timeline-event-rows", String(laneRowCount));
-      for (const event of renderedEvents) {
+      // Keep each visible event on one row, even when a search reveal skips
+      // intermediate events. Drag/drop still receives the complete lane.
+      events.style.setProperty("--db-timeline-event-rows", String(Math.max(1, renderedEvents.length)));
+      for (const [index, event] of renderedEvents.entries()) {
+        const rowNumber = index + 1;
         // 统一按绝对刻度（相对 windowStartKey 的分钟）定位事件两端，再用可见窗口夹取。
         // scale.start < visibleStart → 左侧 jump-to-start；scale.end > visibleEnd → 右侧 jump-to-end。
         // 满宽（覆盖整个可见窗口）是 scale 覆盖 visible 的自然结果，无需特判。
@@ -442,11 +449,11 @@ export class CalendarTimelineRenderer {
         const isClippedEnd = scale.end > visible.endMinutes;
         const isOverEvent = renderStart < renderEnd;
         const eventButton = isOverEvent
-          ? this.renderTimelineEvent(events, config, event, lane.key, model, { renderStart, renderEnd, visible, isClippedStart, isClippedEnd }, lane.events, model.lanes, event.timelineRow || 1)
+          ? this.renderTimelineEvent(events, config, event, lane.key, model, { renderStart, renderEnd, visible, isClippedStart, isClippedEnd }, lane.events, model.lanes, rowNumber)
           : undefined;
         if (continuous) {
-          const before = this.renderTimelineJumpIndicator(events, config, event, "before", "start", model, event.timelineRow || 1);
-          const after = this.renderTimelineJumpIndicator(events, config, event, "after", "end", model, event.timelineRow || 1);
+          const before = this.renderTimelineJumpIndicator(events, config, event, "before", "start", model, rowNumber);
+          const after = this.renderTimelineJumpIndicator(events, config, event, "after", "end", model, rowNumber);
           before.setAttribute("data-timeline-focus-key", JSON.stringify([lane.key, event.filePath, "before"]));
           after.setAttribute("data-timeline-focus-key", JSON.stringify([lane.key, event.filePath, "after"]));
           viewportUpdates.push((start, end) => {
@@ -472,8 +479,8 @@ export class CalendarTimelineRenderer {
             }
           });
         } else {
-          if (isClippedStart) this.renderTimelineJumpIndicator(events, config, event, "before", "start", model, event.timelineRow || 1, isOverEvent);
-          if (isClippedEnd) this.renderTimelineJumpIndicator(events, config, event, "after", "end", model, event.timelineRow || 1, isOverEvent);
+          if (isClippedStart) this.renderTimelineJumpIndicator(events, config, event, "before", "start", model, rowNumber, isOverEvent);
+          if (isClippedEnd) this.renderTimelineJumpIndicator(events, config, event, "after", "end", model, rowNumber, isOverEvent);
         }
       }
       if (hasGroupField && config.timelineGroupField &&
@@ -485,6 +492,7 @@ export class CalendarTimelineRenderer {
       const refreshCreatePreview = this.renderTimelineCreateRow(groupEl, config, model, lane.key);
       if (continuous && refreshCreatePreview) viewportUpdates.push(refreshCreatePreview);
     }
+    this.actions.page?.renderFooter(wrap);
     if (hasGroupField) this.fitTimelineGroupHeaderWidth(wrap, container);
     if (todayPosition) {
       for (const [property, value] of Object.entries(todayPosition.cssProps)) {
@@ -874,9 +882,11 @@ export class CalendarTimelineRenderer {
     this.navigateToTimelineDate(anchor.dateKey, anchor.timeMinutes);
   }
 
-  private renderTimelineGroupHeader(parent: HTMLElement, config: ViewConfig, lane: { key: string; label: string; color?: string; events: CalendarTimelineEvent[] }): boolean {
+  private renderTimelineGroupHeader(
+    parent: HTMLElement, config: ViewConfig, lane: TimelineLaneModel,
+    displayed: CalendarTimelineEvent[], collapsed: boolean,
+  ): void {
     const collapseField = this.getTimelineCollapseField(config);
-    const collapsed = this.isTimelineGroupCollapsed(config, collapseField, lane.key);
     const header = parent.createDiv({ cls: "db-timeline-group-header" });
     const headerLabel = header.createDiv({ cls: "db-timeline-group-header-label" });
     const toggle = headerLabel.createEl("button", {
@@ -886,10 +896,9 @@ export class CalendarTimelineRenderer {
     toggle.setAttribute("data-timeline-focus-key", JSON.stringify([lane.key, "toggle"]));
     toggle.createSpan({ cls: "db-collapse-triangle" });
     bindGroupToggle(toggle, this.actions.groupCollapse, collapseField, lane.key, collapsed);
-    this.renderTimelineGroupTag(headerLabel, lane);
-    this.actions.renderGroupSummaries?.(headerLabel, lane.events.map((event) => event.row), config);
+    this.renderTimelineGroupTag(headerLabel, config, lane, displayed.length);
+    if (displayed.length) this.actions.renderGroupSummaries?.(headerLabel, displayed.map(event => event.row), config);
     header.createDiv({ cls: "db-timeline-group-header-grid" });
-    return collapsed;
   }
 
   private getTimelineCollapseField(config: ViewConfig): string {
@@ -908,7 +917,7 @@ export class CalendarTimelineRenderer {
     return this.actions.groupCollapse?.isCollapsed(field, key) ?? config.collapsedGroups?.[field]?.includes(key) ?? false;
   }
 
-  private renderTimelineGroupTag(parent: HTMLElement, lane: { label: string; color?: string; events: CalendarTimelineEvent[] }): void {
+  private renderTimelineGroupTag(parent: HTMLElement, config: ViewConfig, lane: TimelineLaneModel, shown: number): void {
     const tag = parent.createSpan({ cls: "db-timeline-group-tag" });
     if (lane.color) {
       tag.addClass(`status-color-${lane.color}`);
@@ -916,7 +925,7 @@ export class CalendarTimelineRenderer {
       tag.style.setProperty("--db-timeline-group-tag-fg", `var(--status-color-fg-${lane.color})`);
     }
     tag.createSpan({ cls: "db-timeline-group-title", text: lane.label });
-    tag.createSpan({ cls: "db-timeline-group-count", text: String(lane.events.length) });
+    renderGroupCount(tag, "db-timeline-group-count", config, shown, lane.events.length);
   }
 
   private renderTimelineCreateRow(

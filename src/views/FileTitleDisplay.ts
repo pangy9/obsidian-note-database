@@ -9,14 +9,14 @@ export interface FileTitleDisplay {
   hasDuplicateName: boolean;
 }
 
-/** Build the visible file title pieces; duplicate basenames get a muted folder prefix. */
-export function getFileTitleDisplay(row: RowData, rows: RowData[]): FileTitleDisplay {
+/** Pass rows only when duplicate basenames determine whether to show the folder. */
+export function getFileTitleDisplay(row: RowData, rows?: RowData[]): FileTitleDisplay {
   const name = row.file.basename || row.file.name.replace(/\.md$/, "");
   const fullPath = row.file.path;
   const displayPath = row.file.path.replace(/\.md$/, "");
-  const hasDuplicateName = rows.some((candidate) =>
+  const hasDuplicateName = rows?.some((candidate) =>
     candidate.file.path !== row.file.path && candidate.file.basename === row.file.basename
-  );
+  ) ?? false;
   const slash = row.file.path.lastIndexOf("/");
   const folderPrefix = slash >= 0 ? `${row.file.path.slice(0, slash)}/` : "/";
   return {

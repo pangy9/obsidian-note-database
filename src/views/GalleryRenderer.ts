@@ -1,3 +1,4 @@
+import type { ViewPagination } from "./ViewPagination";
 import { renderRecordButton, type RunRecordButton } from "./RecordButtonRenderer";
 import { App, Menu, setIcon, setTooltip } from "obsidian";
 import { isObsidianTagsKey, resolveOptionDisplay, toBooleanValue, toMultiSelectValuesForKey } from "../data/ColumnTypes";
@@ -23,7 +24,7 @@ import { renderRating, renderProgress, renderProgressRing } from "./NumberDispla
 import { renderRelationValue } from "./RelationValueRenderer";
 import { renderInlineMarkdown, resolveInlineImageSrc, valueToTooltip } from "./InlineMarkdownRenderer";
 import { clampCardFieldWidth, getFieldWidth } from "./ColumnWidth";
-import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { bindGroupToggle, renderGroupCount, renderGroupExpandControls } from "./GroupExpandControls";
 import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { DragDropFeedbackState, resolveDropPlacement } from "./DragDropFeedback";
 import { resolveTitleFieldDisplay } from "../data/TitleFieldDisplay";
@@ -43,6 +44,7 @@ export interface GalleryGroup {
 }
 
 export interface GalleryRendererActions {
+  page?: ViewPagination;
   /** U1-REL-1：relation 列状态判定所需目标库条目集合（缺省仅做 missing 检测）。 */
   getRelationScopePaths?(col: ColumnDef): ReadonlySet<string> | undefined;
   openRow(row: RowData): void;
@@ -99,9 +101,10 @@ export class GalleryRenderer {
     this.container = container;
     container.style.setProperty("--db-gallery-card-width", `${this.getCardSize(config)}px`);
     this.rowByPath = new Map(rows.map((row) => [row.file.path, row]));
-    this.renderTotalHeader(container, rows);
+    const displayed = this.actions.page?.take(rows) ?? rows;
+    this.renderTotalHeader(container, displayed, rows.length);
     const gallery = this.createGallery(container, config);
-    for (const row of rows) this.renderCard(gallery, config, row, undefined, undefined, undefined, rows);
+    for (const row of displayed) this.renderCard(gallery, config, row, undefined, undefined, undefined, rows);
     this.renderNewCard(gallery, undefined, rows);
   }
 
@@ -124,15 +127,18 @@ export class GalleryRenderer {
       });
       toggle.createSpan({ cls: "db-collapse-triangle" });
       bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, collapsed);
-      this.renderGroupCheckbox(header, group.rows);
+      const count = getGroupVisibleCount(config, groupField, group.key, group.rows.length);
+      const candidates = collapsed ? [] : group.rows.slice(0, count);
+      const displayed = this.actions.page?.take(candidates, groupField
+        ? { field: groupField, key: group.key, rows: group.rows } : undefined) ?? candidates;
+      this.renderGroupCheckbox(header, displayed);
       renderGroupLabel(header, config, groupField, group.key, "db-gallery-group-title");
-      header.createSpan({ cls: "db-gallery-group-count", text: String(group.count) });
-      this.actions.renderGroupSummaries?.(header, group.rows, config);
+      renderGroupCount(header, "db-gallery-group-count", config, displayed.length, group.count);
+      if (displayed.length) this.actions.renderGroupSummaries?.(header, displayed, config);
       if (collapsed) continue;
       const gallery = this.createGallery(section, config);
       this.setupGroupDropTarget(gallery, groupField, group.key);
-      const visibleCount = getGroupVisibleCount(config, groupField, group.key, group.rows.length);
-      for (const row of group.rows.slice(0, visibleCount)) this.renderCard(gallery, config, row, groupField, group.key, groups, group.rows);
+      for (const row of displayed) this.renderCard(gallery, config, row, groupField, group.key, groups, group.rows);
       const footer = gallery.createDiv({ cls: "db-gallery-group-footer" });
       const computedGroup = isComputedGroupField(config, groupField);
       this.renderNewCard(footer, computedGroup ? undefined : { [groupField]: group.key || "" }, group.rows, computedGroup);
@@ -140,16 +146,17 @@ export class GalleryRenderer {
     }
   }
 
-  private renderTotalHeader(container: HTMLElement, rows: RowData[]): void {
+  private renderTotalHeader(container: HTMLElement, rows: RowData[], total: number): void {
     const header = container.createDiv({ cls: "db-gallery-total-header" });
     this.renderGroupCheckbox(header, rows);
     header.createSpan({ cls: "db-gallery-group-title", text: t("common.total") });
-    header.createSpan({ cls: "db-gallery-group-count", text: String(rows.length) });
+    header.createSpan({ cls: "db-gallery-group-count", text: String(total) });
   }
 
   private renderGroupCheckbox(parent: HTMLElement, rows: RowData[]): void {
     if (this.actions.isReadOnly) return;
     const checkbox = parent.createEl("input", { cls: "db-gallery-group-checkbox", attr: { type: "checkbox" } });
+    checkbox.disabled = !rows.length;
     checkbox.checked = this.actions.areAllRowsSelected(rows);
     checkbox.indeterminate = rows.some((row) => this.actions.isRowSelected(row)) && !checkbox.checked;
     checkbox.onclick = (event) => event.stopPropagation();
@@ -224,7 +231,7 @@ export class GalleryRenderer {
       });
       markNoteHoverLink(titleEl, row.file.path, row.file.path);
       if (title.isFileTitle) {
-        renderStackedFileTitle(titleEl, getFileTitleDisplay(row, Array.from(this.rowByPath.values())), true);
+        renderStackedFileTitle(titleEl, getFileTitleDisplay(row), true);
         if (!this.actions.isReadOnly && this.actions.editFileName) {
           titleEl.addClass("db-editable-cell");
           setFieldTooltip(titleEl, row.file.path, t("cell.doubleClickRename"));
@@ -534,7 +541,7 @@ export class GalleryRenderer {
   }
 
   private getCellValue(row: RowData, col: ColumnDef): unknown {
-    if (col.key === "file.name") return getFileTitleDisplay(row, Array.from(this.rowByPath.values())).displayPath;
+    if (col.key === "file.name") return getFileTitleDisplay(row).displayPath;
     if (isFileFieldKey(col.key)) return getRowFileFieldValue(row, col.key);
     if (col.type === "computed" || col.type === "rollup") {
       return row.computed[col.type === "computed" ? col.computedKey || col.key : col.key];

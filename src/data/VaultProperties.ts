@@ -94,8 +94,7 @@ export function collectVaultPropertiesFromMetadataCache(app: App): VaultProperty
     .sort((a, b) => a.key.localeCompare(b.key));
 }
 
-/** Refresh the plugin-owned vault property cache. Call on plugin load and after metadata
- *  changes; callers that only need values should use `getVaultProperties`. */
+/** Warm the picker cache after layout or metadata changes. */
 export function refreshVaultPropertyCache(app: App): VaultProperty[] {
   const started = nowMs();
   cachedProperties = collectVaultPropertiesFromMetadataCache(app);
@@ -118,8 +117,8 @@ export function getVaultPropertyCacheInfo(): VaultPropertyCacheInfo {
   return { ...cacheInfo };
 }
 
-/** Test-only: reset the cache so unit tests don't leak state across cases. */
-export function __resetVaultPropertiesCacheForTests(): void {
+/** A reloaded plugin must not serve properties from a previous session. */
+export function clearVaultPropertyCache(): void {
   cachedProperties = null;
   cacheInfo = { count: 0, refreshedAt: 0, durationMs: 0 };
 }

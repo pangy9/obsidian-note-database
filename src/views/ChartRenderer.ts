@@ -1,3 +1,4 @@
+import { renderLoadMore } from "./ViewPagination";
 import { App, Modal, Notice, setIcon } from "obsidian";
 import { makeModalDraggable } from "./modals/ModalDrag";
 import type { ChartDataset, ChartType as ChartJsType, Plugin } from "chart.js";
@@ -638,6 +639,7 @@ export class ChartRenderer {
     const app = rows[0]?.app || this.lastRender?.rows[0]?.app;
     if (app) {
       new ChartDrilldownModal(app, {
+        pageSize: config.pageSize ?? 100,
         title: getChartTitle(config, this.lastRender?.columns || []),
         groupLabel: isStackedResult(result) ? result.labels[index] || key : result.points[index]?.label || key,
         primaryField: config.chartGroupField,
@@ -909,6 +911,7 @@ export class ChartRenderer {
 }
 
 interface ChartDrilldownOptions {
+  pageSize: number;
   title: string;
   groupLabel: string;
   primaryField: string;
@@ -944,22 +947,31 @@ class ChartDrilldownModal extends Modal {
       headerRow.createEl("th", { text: this.options.seriesColumn?.label || this.options.seriesField });
     }
     const tbody = table.createEl("tbody");
-    for (const row of this.options.rows.slice(0, 100)) {
-      const item = tbody.createEl("tr", { cls: "db-chart-drilldown-row" });
-      const name = item.createEl("td", { cls: "db-chart-drilldown-name", text: row.file.basename || row.file.name.replace(/\.md$/i, "") });
-      item.createEl("td", { cls: "db-chart-drilldown-path", text: row.file.path });
-      item.createEl("td", { cls: "db-chart-drilldown-cell-value", text: formatChartDrilldownCellValue(row, this.options.primaryField, this.options.primaryColumn) });
-      if (this.options.seriesField) {
-        item.createEl("td", { cls: "db-chart-drilldown-cell-value", text: formatChartDrilldownCellValue(row, this.options.seriesField, this.options.seriesColumn) });
+    let shown = 0;
+    const append = () => {
+      const end = Math.min(shown + this.options.pageSize, this.options.rows.length);
+      for (const row of this.options.rows.slice(shown, end)) {
+        const item = tbody.createEl("tr", { cls: "db-chart-drilldown-row" });
+        const name = item.createEl("td", { cls: "db-chart-drilldown-name", text: row.file.basename || row.file.name.replace(/\.md$/i, "") });
+        item.createEl("td", { cls: "db-chart-drilldown-path", text: row.file.path });
+        item.createEl("td", { cls: "db-chart-drilldown-cell-value", text: formatChartDrilldownCellValue(row, this.options.primaryField, this.options.primaryColumn) });
+        if (this.options.seriesField) {
+          item.createEl("td", { cls: "db-chart-drilldown-cell-value", text: formatChartDrilldownCellValue(row, this.options.seriesField, this.options.seriesColumn) });
+        }
+        name.onclick = () => {
+          void this.app.workspace.openLinkText(row.file.path, "", false);
+          this.close();
+        };
       }
-      name.onclick = () => {
-        void this.app.workspace.openLinkText(row.file.path, "", false);
-        this.close();
-      };
-    }
-    if (this.options.rows.length > 100) {
-      contentEl.createDiv({ cls: "db-chart-drilldown-more", text: t("chart.drilldownMore", { count: String(this.options.rows.length - 100) }) });
-    }
+      shown = end;
+      if (shown < this.options.rows.length) {
+        const footer = renderLoadMore(tableWrap, shown, this.options.rows.length, () => {
+          footer.remove();
+          append();
+        });
+      }
+    };
+    append();
     const actions = contentEl.createDiv({ cls: "db-chart-drilldown-actions" });
     const filterButton = actions.createEl("button", { cls: "mod-cta", text: t("chart.applyFilter") });
     filterButton.onclick = () => {

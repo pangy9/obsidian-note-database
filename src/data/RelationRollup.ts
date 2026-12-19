@@ -1,5 +1,5 @@
 import { TFile, type App } from "obsidian";
-import { evaluateComputedFields } from "./ComputedEvaluator";
+import { createComputedEvaluator, RollupSnapshot } from "./ComputedEvaluator";
 import { isFileFieldKey } from "./FileFields";
 import { getRowFileFieldValue } from "./FileFieldObsidian";
 import { parseRelationValues } from "./RelationLinks";
@@ -11,6 +11,8 @@ import type { NoteRecord } from "./DataSource";
 export interface RelationRollupContext {
   app: App;
   sourceRecords: NoteRecord[];
+  /** Track resolved links even when a write could still change target membership. */
+  trackUnmatchedTargets?: boolean;
   sourceDatabase: DatabaseConfig;
   databases: DatabaseConfig[];
   getRecordsForDatabase(database: DatabaseConfig): NoteRecord[];
@@ -18,8 +20,19 @@ export interface RelationRollupContext {
 
 export interface RelationRollupResult {
   valuesByPath: Map<string, Record<string, unknown>>;
-  /** Valid target paths referenced by the source rows, used to scope refreshes. */
+  /** Target paths referenced by the source rows, used to scope refreshes. */
   targetPaths: Set<string>;
+}
+
+interface RollupTarget {
+  database: DatabaseConfig;
+  recordsByPath: Map<string, NoteRecord>;
+  evaluate?: ReturnType<typeof createComputedEvaluator>;
+}
+
+function targetEvaluator(target: RollupTarget) {
+  const { computedFields, columns } = target.database.schema;
+  return target.evaluate ??= createComputedEvaluator(computedFields, columns);
 }
 
 export function buildRelationRollups(context: RelationRollupContext): RelationRollupResult {
@@ -34,12 +47,9 @@ export function buildRelationRollups(context: RelationRollupContext): RelationRo
   const rollupColumns = context.sourceDatabase.schema.columns.filter(
     (column) => column.type === "rollup" && column.rollupConfig
   );
-  if (rollupColumns.length === 0) return { valuesByPath, targetPaths };
+  if (!rollupColumns.length || !context.sourceRecords.length) return { valuesByPath, targetPaths };
 
-  const targetCache = new Map<string, {
-    database: DatabaseConfig;
-    recordsByPath: Map<string, NoteRecord>;
-  }>();
+  const targetCache = new Map<string, RollupTarget>();
 
   const getTarget = (relation: ColumnDef) => {
     const targetDatabaseId = relation.relationConfig?.targetDatabaseId;
@@ -56,7 +66,17 @@ export function buildRelationRollups(context: RelationRollupContext): RelationRo
     return target;
   };
 
+  // All aggregations on the same row must see the same target objects, including
+  // self-links and raw properties referenced by a linked formula.
+  const needsSnapshot = rollupColumns.some(({ rollupConfig: config }) => {
+    if (!config || config.aggregation === "count") return false;
+    const relation = relationColumns.get(config.relationField);
+    const target = relation && getTarget(relation);
+    return target && target.database.schema.columns.some(c => c.key === config.targetField && c.type === "computed")
+      && !targetEvaluator(target).readOnly;
+  });
   for (const sourceRecord of context.sourceRecords) {
+    const snapshot = needsSnapshot ? new RollupSnapshot() : undefined;
     const derived: Record<string, unknown> = {};
     for (const rollup of rollupColumns) {
       const config = rollup.rollupConfig!;
@@ -68,40 +88,44 @@ export function buildRelationRollups(context: RelationRollupContext): RelationRo
       }
       const relatedRecords: NoteRecord[] = [];
       const seenPaths = new Set<string>();
-      for (const link of parseRelationValues(sourceRecord.frontmatter[relation.key])) {
+      const links = sourceRecord.frontmatter[relation.key];
+      for (const link of parseRelationValues(snapshot ? snapshot.copy(links) : links)) {
         const resolved = context.app.metadataCache.getFirstLinkpathDest(link.target, sourceRecord.file.path);
         if (!resolved || seenPaths.has(resolved.path)) continue;
         const record = target.recordsByPath.get(resolved.path);
+        if (record || context.trackUnmatchedTargets) targetPaths.add(resolved.path);
         if (!record) continue;
         seenPaths.add(resolved.path);
-        targetPaths.add(resolved.path);
         relatedRecords.push(record);
       }
       derived[rollup.key] = aggregateRollup(
         relatedRecords,
-        target.database,
+        target,
         config.targetField,
         config.aggregation,
-        context.app
+        context.app,
+        snapshot
       );
     }
-    valuesByPath.set(sourceRecord.file.path, derived);
+    const values = snapshot?.finish(sourceRecord.frontmatter, derived) ?? derived;
+    valuesByPath.set(sourceRecord.file.path, values);
   }
   return { valuesByPath, targetPaths };
 }
 
 function aggregateRollup(
   records: NoteRecord[],
-  database: DatabaseConfig,
+  target: RollupTarget,
   targetField: string,
   aggregation: NonNullable<ColumnDef["rollupConfig"]>["aggregation"],
-  app: App
+  app: App,
+  snapshot?: RollupSnapshot
 ): unknown {
   if (aggregation === "count") return records.length;
-  const column = database.schema.columns.find((candidate) => candidate.key === targetField);
+  const column = target.database.schema.columns.find((candidate) => candidate.key === targetField);
   if (column?.type === "rollup") return emptyRollupValue(aggregation);
   const values = records.flatMap((record) => {
-    const value = getTargetFieldValue(record, database, column, targetField, app);
+    const value = getTargetFieldValue(record, target, column, targetField, app, snapshot);
     return Array.isArray(value)
       ? value.map((entry: unknown) => entry)
       : value == null || value === ""
@@ -131,30 +155,35 @@ function aggregateRollup(
 
 function getTargetFieldValue(
   record: NoteRecord,
-  database: DatabaseConfig,
+  target: RollupTarget,
   column: ColumnDef | undefined,
   targetField: string,
-  app: App
+  app: App,
+  snapshot?: RollupSnapshot
 ): unknown {
   if (isFileFieldKey(targetField)) {
     return getRowFileFieldValue({
       app,
       file: record.file,
-      frontmatter: record.frontmatter,
+      frontmatter: snapshot ? snapshot.copy(record.frontmatter) : record.frontmatter,
       cache: app.metadataCache.getFileCache(record.file),
       computed: {},
     }, targetField);
   }
   if (column?.type === "computed") {
+    const { database } = target;
     const thisFile = database.baseThisFilePath
       ? app.vault.getAbstractFileByPath(database.baseThisFilePath)
       : null;
-    const computed = evaluateComputedFields(
-      database.schema.computedFields,
-      database.schema.columns,
-      record.frontmatter,
+    const evaluate = targetEvaluator(target);
+    // Pure Bases already normalizes the record. Its date leaves and
+    // deferred links still use the same per-row snapshot.
+    const onlyBases = database.schema.computedFields.every(def => def.expressionSyntax === "base");
+    const computed = evaluate(
+      snapshot && !onlyBases ? snapshot.copy(record.frontmatter) : record.frontmatter,
       {
         app,
+        linkedInputs: snapshot,
         file: record.file,
         thisFile: thisFile instanceof TFile ? thisFile : undefined,
         thisFrontmatter: thisFile instanceof TFile
@@ -164,7 +193,8 @@ function getTargetFieldValue(
     );
     return computed[column.computedKey || column.key];
   }
-  return record.frontmatter[targetField];
+  const raw = record.frontmatter[targetField];
+  return snapshot ? snapshot.copy(raw) : raw;
 }
 
 function emptyRollupValue(aggregation: NonNullable<ColumnDef["rollupConfig"]>["aggregation"]): unknown {

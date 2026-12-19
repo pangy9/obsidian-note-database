@@ -11,7 +11,7 @@ vi.mock("../data/FileFieldObsidian", () => ({
 // Supply the raw datetime a formula would return; exercise the actual pipeline's
 // computed result type resolution, sorting and filtering together.
 vi.mock("../data/ComputedEvaluator", () => ({
-  evaluateComputedFields: (_defs: unknown, _columns: unknown, frontmatter: Record<string, unknown>) => ({ day: frontmatter.time }),
+  createComputedEvaluator: () => (frontmatter: Record<string, unknown>) => ({ day: frontmatter.time }),
 }));
 
 describe("computed date row pipeline", () => {

@@ -5,7 +5,6 @@ import { ViewStateStore } from '../views/ViewStateStore';
 import type { ViewConfig } from '../data/types';
 vi.mock('obsidian', () => ({ TFile: class {}, TFolder: class {}, normalizePath: (path: string) => path }));
 vi.mock('../data/FileFieldObsidian', () => ({ getRowFileFieldValue: () => undefined }));
-vi.mock('../data/ComputedEvaluator', () => ({ evaluateComputedFields: () => ({}) }));
 it('a saved numeric comparison after an earlier numeric-to-text field change', () => {
   const records = [1, 2].map(amount => ({ file: {path: `${amount}.md`, name: `${amount}.md`, basename: String(amount)} as any, frontmatter: { amount: String(amount) } }));
   const persisted = { db_view: true, database: { id: 'test', name: 'Existing DB', columns: [{key: 'amount', type: 'text'}], views: [{ id: 'v', name: 'Saved view', viewType: 'table', filters: [{ field: 'amount', op: 'eq', value: '01' }] }] } };

@@ -1,3 +1,4 @@
+import { ViewPagination } from "./ViewPagination";
 import { revealCalendarTimelineSearchResult } from "./CalendarTimelineSearchReveal";
 import type { ReminderCompletionRename } from "../data/RecordReminders";
 import { openDatabaseCardNote, type DatabaseReturnView } from "./DatabaseNoteReturn";
@@ -157,10 +158,12 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   private boardRenderer: BoardRenderer;
   private galleryRenderer: GalleryRenderer;
   private listRenderer: ListRenderer;
+  private readonly page = new ViewPagination();
   private chartRenderer = new ChartRenderer();
   private calendarToolbarRenderer = new CalendarToolbarRenderer();
   private chartToolbarRenderer = new ChartToolbarRenderer();
   private calendarRenderer = new CalendarRenderer(this.withEmbeddedReadonly<ConstructorParameters<typeof CalendarRenderer>[0]>({
+    page: this.page,
     openRow: (row) => this.dataSource.openNote(row.file),
     openRecordDetail: (anchorEl, row) => this.openRecordDetailPanel(anchorEl, row),
     isReadOnly: this.isEmbedReadOnly(),
@@ -185,6 +188,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     this.saveEmbeddedConfigInBackground();
   });
   private calendarTimelineRenderer = new CalendarTimelineRenderer(this.withEmbeddedReadonly<ConstructorParameters<typeof CalendarTimelineRenderer>[0]>({
+    page: this.page,
     app: this.app,
     openRow: (row) => this.dataSource.openNote(row.file),
     openRecordDetail: (anchorEl, row) => this.openRecordDetailPanel(anchorEl, row),
@@ -358,7 +362,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
         if (live) { col.statusOptions = live.statusOptions; col.statusPresetId = live.statusPresetId; }
       },
       async (row, col, value) => { await this.dataOperations.editField([row.file.path], col, value); },
-      (row) => this.getFileTitleInfo(row),
+      getFileTitleDisplay,
       () => this.config?.schema.computedFields || [],
       this.app,
       undefined,
@@ -405,6 +409,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       refresh: () => { if (this.config) this.renderResults(this.config); },
     });
     this.tableRenderer = new TableRenderer(this.app, {
+      page: this.page,
       getVisibleColumns: (config, rows) => getVisibleColumns(config, rows, this.vs(config), this.pendingShowColumns),
       isRowSelected: (row) => this.selectedRows.has(row.file.path),
       toggleRowSelected: (row, selected, event) => this.toggleRowSelected(row, selected, event),
@@ -420,7 +425,6 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       renderCell: (td, row, col) => {
         if (this.isEmbedReadOnly()) this.renderReadOnlyCell(td, row, col);
         else this.cellRenderer.renderCell(td, row, col);
-        if (!this.tableRenderer.windowed) td.toggleClass("db-cell-range-selected", this.isEmbedCellSelected(row.file.path, col.key));
         this.setupEmbedCellSelection(td, row, col);
       },
       setupFillHandle: (td, row, col) => this.setupEmbeddedFillHandle(td, row, col),
@@ -437,6 +441,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       get isReadOnly() { return readOnly(); },
     });
     this.boardRenderer = new BoardRenderer(this.app, {
+      page: this.page,
       getRelationScopePaths: (col) => this.getRelationScopePaths(col),
       openRow: (row) => this.dataSource.openNote(row.file),
       openNoteFromCard: (row, anchor) => this.openNoteFromDatabaseCard(row, anchor),
@@ -466,6 +471,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
     });
     this.galleryRenderer = new GalleryRenderer(this.app, {
+      page: this.page,
       getRelationScopePaths: (col) => this.getRelationScopePaths(col),
       openRow: (row) => this.dataSource.openNote(row.file),
       createEntry: (defaults) => { if (!this.isEmbedReadOnly()) void this.createBlankEntry(defaults); },
@@ -491,6 +497,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
     });
     this.listRenderer = new ListRenderer(this.app, {
+      page: this.page,
       getRelationScopePaths: (col) => this.getRelationScopePaths(col),
       openRow: (row) => this.dataSource.openNote(row.file),
       createEntry: (defaults) => { if (!this.isEmbedReadOnly()) void this.createBlankEntry(defaults); },
@@ -633,6 +640,11 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       this.render();
     }));
     this.observeVisibility();
+    const path = this.parseEmbeddedReference().dbPath;
+    if (path) {
+      const target = this.app.vault.getAbstractFileByPath(normalizePath(path.trim()));
+      if (target instanceof TFile) void this.dataSource.verifyDatabaseFile(target);
+    }
     this.render();
   }
 
@@ -748,7 +760,16 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     this.containerEl.toggleClass("note-database-embed-headerless", this.shouldHideHeaderChrome());
     const config = this.getEmbeddedConfig();
     if (!config) {
-      this.containerEl.createDiv({ cls: "db-empty", text: t("errors.databaseViewNotFound") });
+      this.rows = [];
+      this.selectedRows.clear();
+      this.cellSelection = null;
+      const file = this.currentSourcePath && this.app.vault.getAbstractFileByPath(this.currentSourcePath);
+      const state = file instanceof TFile ? this.dataSource.getDatabaseFileState(file) : undefined;
+      this.containerEl.createDiv({
+        cls: "db-empty",
+        text: state?.kind === "checking" ? t("recovery.checking", { name: this.currentSourcePath })
+          : state?.kind === "blocked" ? t("recovery.paused") : t("errors.databaseViewNotFound"),
+      });
       this.restoreEmbeddedHostViewport(hostViewport);
       return;
     }
@@ -920,6 +941,17 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   }
 
   private handleDataChanged(batch: DataChangeBatch): void {
+    const definitionChanged = this.currentSourcePath && batch.changes.some(change =>
+      change.path === this.currentSourcePath || change.oldPath === this.currentSourcePath);
+    if (definitionChanged && (!this.isSourceAvailable(this.currentSourcePath) || !this.config)) {
+      // A suspended definition cannot wait for the ordinary row refresh debounce or an editor to close.
+      this.pendingDatabaseOverride = undefined;
+      this.formRenderer.destroy();
+      this.currentDbConfig = undefined;
+      this.pendingSourceReload = false;
+      this.hardRefreshFromSource();
+      return;
+    }
     this.deferRefreshUntilVisible();
     const observable = batch.changes.filter((change) => change.sourceInstanceId !== this.instanceId);
     if (observable.length === 0) return;
@@ -927,6 +959,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     const database = this.currentDbConfig;
     let relationDependencyChanged = false;
     const relevant = observable.filter((change) => {
+      if (!database && (change.definitionChanged || change.kind === "created" ||
+        this.dataSource.getRecordSnapshot(change.path)?.frontmatter.db_view === true)) return true;
       const sourceConfigEcho = change.origin === "plugin" &&
         Boolean(change.sourceInstanceId) &&
         (change.path === this.currentSourcePath || change.oldPath === this.currentSourcePath);
@@ -961,7 +995,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     });
     if (relationDependencyChanged) this.pendingRelationRefresh = true;
     if (relevant.length === 0) return;
-    if (relevant.some((change) => change.path === this.currentSourcePath || change.oldPath === this.currentSourcePath)) {
+    if (!database || relevant.some((change) => change.path === this.currentSourcePath || change.oldPath === this.currentSourcePath)) {
+      this.pendingDatabaseOverride = undefined;
       this.pendingSourceReload = true;
     }
     this.refreshCoordinator.mark(relevant.map((change) => change.path));
@@ -1029,7 +1064,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   private tryPatchChangedTableRows(paths: string[]): boolean {
     if (this.tableRenderer.windowed) return false;
     const config = this.config;
-    if (!config || paths.length === 0 || config.viewType !== "table") return false;
+    if (!config || config.pageSize || paths.length === 0 || config.viewType !== "table") return false;
     const state = this.vs(config);
     if (state.searchText.trim()) return false;
     if (config.schema.columns.some((column) => column.type === "rollup")) return false;
@@ -1241,7 +1276,11 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     return !mutation.viewId || view.id === mutation.viewId;
   }
 
-  private renderResults(config: ViewConfig, options: { viewport?: DatabaseViewportRequest } = {}): void {
+  private renderResults(config: ViewConfig, options: { viewport?: DatabaseViewportRequest; reuseRows?: boolean } = {}): void {
+    // A rectangular selection must never expand into previously unseen cells.
+    const grid = () => this.cellSelection
+      ? JSON.stringify([this.getEmbedTableRowPaths(), this.getEmbedTableColKeys()]) : undefined;
+    const previousGrid = grid();
     this.tableRenderer.releaseRows();
     this.groupCollapse.clear();
     this.closeCalendarTimelineSearchResultsPanel();
@@ -1262,8 +1301,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     this.applyViewTypeClass(config.viewType || "table");
     const target = this.containerEl;
     const staleViewSelector = config.viewType === "chart"
-      ? ".db-summary, .db-table-wrap, .db-grouped-table, .db-board, .db-gallery, .db-gallery-grouped, .db-gallery-total-header, .db-list, .db-list-grouped, .db-list-total-header, .db-calendar, .db-timeline, .db-form-stage, .db-empty"
-      : ".db-summary, .db-table-wrap, .db-grouped-table, .db-board, .db-gallery, .db-gallery-grouped, .db-gallery-total-header, .db-list, .db-list-grouped, .db-list-total-header, .db-chart, .db-chart-empty, .db-chart-number, .db-calendar, .db-timeline, .db-form-stage, .db-empty";
+      ? ".db-view-page, .db-summary, .db-table-wrap, .db-grouped-table, .db-board, .db-gallery, .db-gallery-grouped, .db-gallery-total-header, .db-list, .db-list-grouped, .db-list-total-header, .db-calendar, .db-timeline, .db-form-stage, .db-empty"
+      : ".db-view-page, .db-summary, .db-table-wrap, .db-grouped-table, .db-board, .db-gallery, .db-gallery-grouped, .db-gallery-total-header, .db-list, .db-list-grouped, .db-list-total-header, .db-chart, .db-chart-empty, .db-chart-number, .db-calendar, .db-timeline, .db-form-stage, .db-empty";
     target.querySelectorAll(staleViewSelector).forEach((el) => el.remove());
     this.formRenderer.destroy();
     if (!config.schema.columns || config.schema.columns.length === 0) {
@@ -1271,18 +1310,23 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       this.restoreEmbeddedHostViewport(hostViewport);
       return;
     }
-    let records: NoteRecord[];
-    try {
-      records = this.dataSource.getRecordsForConfig(this.getEffectiveConfig(config));
-    } catch (err) {
-      target.createDiv({ cls: "db-empty", text: t("errors.dataReadFailed", { error: String(err) }) });
-      this.restoreEmbeddedHostViewport(hostViewport);
-      return;
-    }
+    if (!options.reuseRows) {
+      let records: NoteRecord[];
+      try {
+        records = this.dataSource.getRecordsForConfig(this.getEffectiveConfig(config));
+      } catch (err) {
+        target.createDiv({ cls: "db-empty", text: t("errors.dataReadFailed", { error: String(err) }) });
+        this.restoreEmbeddedHostViewport(hostViewport);
+        return;
+      }
 
-    const pipelineConfig = config.viewType === "chart" ? { ...config, manualOrder: undefined } : config;
-    this.rows = this.buildRowsWithRelations(records, pipelineConfig, this.vs(config), this.currentDbConfig, true);
-    this.timelineInvalidRowsVersion += 1;
+      const pipelineConfig = config.viewType === "chart" ? { ...config, manualOrder: undefined } : config;
+      this.rows = this.buildRowsWithRelations(records, pipelineConfig, this.vs(config), this.currentDbConfig, true);
+      this.timelineInvalidRowsVersion += 1;
+    }
+    this.page.begin(config, this.vs(config), this.currentSourcePath ?? "", this.currentViewIndex,
+      this.pendingSearchResultRevealPath,
+      () => this.renderResults(config, { viewport: "preserve-raw", reuseRows: true }), this.selectedRows.size > 0);
     if (config.viewType !== "chart" && config.viewType !== "form") {
       this.summaryRenderer.render(target, this.rows, config, this.currentDbConfig, {
         onChange: () => {
@@ -1384,8 +1428,16 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
         },
       });
     }
+    if (previousGrid && previousGrid !== grid()) {
+      this.cellSelection = null;
+      this.isSelectingCells = false;
+      this.showCellFillInput = false;
+    }
+    if (previousGrid) this.renderEmbedCellSelectionClasses();
+    if (config.viewType !== "timeline") this.page.renderFooter(target);
     const visiblePaths = new Set(this.rows.map((row) => row.file.path));
-    for (const path of this.selectedRows) if (!visiblePaths.has(path)) this.selectedRows.delete(path);
+    for (const path of this.selectedRows) if (!visiblePaths.has(path) || !this.page.canSelect(path)) this.selectedRows.delete(path);
+    if (this.lastSelectedRowPath && !this.page.canSelect(this.lastSelectedRowPath)) this.lastSelectedRowPath = null;
     this.renderEmbedSelectionStatusBar();
     this.renderCalendarTimelineSearchResultsPanel(config);
     this.revealPendingSearchResult();
@@ -1531,8 +1583,8 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     const path = this.pendingSearchResultRevealPath;
     if (!path) return;
     const target = this.findRenderedRowElement(path);
-    if (!target) return;
     this.pendingSearchResultRevealPath = undefined;
+    if (!target) return;
     window.requestAnimationFrame(() => {
       if (!target.isConnected) return;
       revealCalendarTimelineSearchResult(target);
@@ -2415,9 +2467,11 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   }
 
   private resolveDatabaseEntry(ref: EmbeddedReference): EmbeddedDatabaseEntry | undefined {
-    const pending = this.pendingDatabaseOverride;
+    const pending = this.pendingDatabaseOverride && this.isSourceAvailable(this.pendingDatabaseOverride.sourcePath)
+      ? this.pendingDatabaseOverride : undefined;
     if (ref.dbPath) {
       const normalized = normalizePath(ref.dbPath.trim());
+      if (!this.isSourceAvailable(normalized)) return undefined;
       if (pending?.sourcePath === normalized) return pending;
       return this.getDatabaseEntries().find((entry) => entry.sourcePath === normalized);
     }
@@ -2458,8 +2512,14 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     if (checkbox) checkbox.disabled = true;
   }
 
+  private isSourceAvailable(path: string): boolean {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    return file instanceof TFile && this.dataSource.getDatabaseFileState(file).kind === "ready";
+  }
+
   private isEmbedReadOnly(): boolean {
-    return this.persistMode === "codeblock" && this.embeddedReadOnly;
+    return (this.persistMode === "codeblock" && this.embeddedReadOnly)
+      || (!!this.currentSourcePath && !this.isSourceAvailable(this.currentSourcePath));
   }
 
   private showEmbeddedFormulaModal(col: ColumnDef, restoreFocusRow?: RowData): void {
@@ -2734,7 +2794,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
     if (!currentRule) {
       state.sortRules = [{ field: col.key, direction: "asc" }];
     } else if (currentRule.direction === "asc") {
-      state.sortRules = [{ field: col.key, direction: "desc" }];
+      state.sortRules = [{ ...currentRule, direction: "desc" }];
     } else {
       state.sortRules = [];
     }
@@ -3212,6 +3272,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   ): Promise<boolean> {
     if (this.isEmbedReadOnly() || !this.config) return false;
     const requestSourcePath = this.currentSourcePath;
+    const requestViewId = this.config.id;
     const config = this.getEffectiveConfig(this.config);
     try {
       const setting = this.currentDbConfig?.newRecordTemplate;
@@ -3255,6 +3316,11 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
         template?.engine === "templater"
           ? (file) => runTemplaterOnCreatedFile(this.app, file)
           : undefined,
+        (file) => {
+          if (this.currentSourcePath === requestSourcePath && this.config?.id === requestViewId) {
+            this.page.reveal(file.path);
+          }
+        },
       );
     } catch (error) {
       new Notice(t("errors.createFailed", { error: String(error) }));
@@ -3578,7 +3644,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
   }
 
   private async saveEmbeddedConfigToSource(mutationOverride?: ViewConfigMutation): Promise<void> {
-    if (!this.config) return;
+    if (!this.config || this.isEmbedReadOnly()) return;
     const file = this.app.vault.getAbstractFileByPath(this.sourcePath);
     if (!(file instanceof TFile)) return;
     if (this.persistMode === "frontmatter") {
@@ -4131,12 +4197,18 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
 
   private async pasteEmbeddedCells(): Promise<void> {
     if (!this.config || !this.cellSelection) return;
+    const selection = this.cellSelection;
     const matrix = parseClipboardTable(await navigator.clipboard.readText());
+    if (selection !== this.cellSelection) return;
     if (!matrix.length) return;
     const rowPaths = this.getEmbedTableRowPaths();
     const colKeys = this.getEmbedTableColKeys();
     const layout = planTablePasteLayout(rowPaths, colKeys, this.getSelectedEmbedCellAddresses(), matrix);
     if (!layout) return;
+    if (layout.newRows && this.page.hasMore) {
+      new Notice(t("pagination.paste"));
+      return;
+    }
     const rows = new Map(this.rows.map((row) => [row.file.path, row]));
     const columns = new Map(this.config.schema.columns.map((col) => [col.key, col]));
     const writes: Array<{ path: string; column: ColumnDef; value: unknown }> = [];
@@ -4234,7 +4306,7 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       seen.add(path);
       paths.push(path);
     });
-    return paths.length > 0 ? paths : this.rows.map((row) => row.file.path);
+    return paths;
   }
 
   /** Get column keys in the order they appear in the rendered table thead */
@@ -4328,12 +4400,6 @@ export class EmbeddedDatabaseRenderer extends MarkdownRenderChild {
       }
     }
     return addrs;
-  }
-
-  private isEmbedCellSelected(rowPath: string, colKey: string): boolean {
-    if (!this.cellSelection) return false;
-    const addrs = this.getSelectedEmbedCellAddresses();
-    return addrs.some((addr) => addr.rowPath === rowPath && addr.colKey === colKey);
   }
 
   private clearEmbedCellSelection(): void {

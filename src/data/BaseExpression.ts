@@ -2,7 +2,7 @@ import { App, CachedMetadata, getAllTags, normalizePath, TFile } from "obsidian"
 import { hasObsidianTagValue, toObsidianTagValues } from "./ColumnTypes";
 import { ComputedFieldEngine } from "./ComputedField";
 import { isDateLikeColumnType } from "./DateTimeFormat";
-import { safeEval, createSafeBuiltin } from "./SafeEval";
+import { safeEval, createSafeBuiltin, type FormulaRuntime } from "./SafeEval";
 import { safeString } from "./SafeString";
 import { ColumnDef, ComputedFieldDef } from "./types";
 import type { MomentConstructor, MomentDurationLike } from "./MomentTypes";
@@ -18,6 +18,9 @@ export interface BaseExpressionContext {
   computedFields?: ComputedFieldDef[];
   columns?: ColumnDef[];
   computedValues?: Record<string, unknown>;
+  runtime?: FormulaRuntime;
+  throwOnError?: boolean;
+  linkedInputs?: { forBase(value: object): object; links: WeakSet<object> };
 }
 
 const DANGEROUS_TOKENS: Array<{ pattern: RegExp; label: string }> = [
@@ -84,7 +87,8 @@ export function evaluateBaseComputedFields(
           computedFields: [],
           computedValues: result,
         });
-      } catch {
+      } catch (error) {
+        if (context.throwOnError) throw error;
         result[def.key] = null;
       }
     }
@@ -943,6 +947,48 @@ function isEscaped(source: string, index: number): boolean {
   return backslashes % 2 === 1;
 }
 
+// Use the same dependency rules for dotted, quoted and optional calls.
+// An indirect call or interpolated expression can hide either kind of read.
+// In that case fall back to a full refresh rather than dropping an update.
+function dependencyCode(expression: string): string | undefined {
+  if (typeof expression !== "string") return "";
+  const code = maskStringLiterals(expression.replace(/\[\s*(["'])([a-zA-Z_$][\w$]*)\1\s*\]/g, ".$2"))
+    .replace(/\?\.(?=\s*(?:\(|\[))/g, "").replace(/\?\./g, ".");
+  if (/[\])]\s*\(/.test(code) || (code.includes("`") && expression.includes("${"))) return;
+  return code;
+}
+
+export function baseReadsOtherFiles(expression: string, pathsChanged = false): boolean {
+  // A file creation, deletion or rename can change the resolution of
+  // any wiki link, including links enumerated or compared implicitly.
+  if (pathsChanged) return true;
+  const code = dependencyCode(expression);
+  // The file resolver also works as a callback, e.g. Array.from(paths, file).
+  return code === undefined || /\blink\s*\(/.test(code)
+    || /\b(?:file|this|__thisFile|asFile|hasLink|linksTo)\b(?!\s*(?:\.|\[))/.test(code)
+    || /\.\s*(?:links|embeds|backlinks|resolvedPath)\b/.test(code)
+    || /\[(?!\s*(?:" *"|' *'|\d+)\s*\])/.test(code);
+}
+
+/** Static formula.key reads only that field. Passing the whole object or
+ * indexing it dynamically can observe any rollup, including during sync. */
+export function baseReadsRollup(expression: string, keys: ReadonlySet<string>): boolean {
+  const code = dependencyCode(expression);
+  if (code === undefined) return true;
+  for (const match of code.matchAll(/\bformula\b(?:\s*\.\s*([\p{ID_Start}_$][\p{ID_Continue}$]*))?/gu)) {
+    if (!match[1] || keys.has(match[1]) || keys.has(`formula.${match[1]}`)) return true;
+  }
+  return false;
+}
+
+export function baseReadsProperty(expression: string, keys: string[]): boolean {
+  const code = dependencyCode(expression);
+  // Dynamic indexing, object enumeration and computed property names can
+  // observe a key without spelling it in the expression.
+  return code === undefined || /\[(?!\s*(?:" *"|' *')\s*\])|\b(?:keys|values|entries|hasProperty)\s*\(/.test(code)
+    || (typeof expression === "string" && keys.some(key => expression.includes(key)));
+}
+
 function maskStringLiterals(expression: string): string {
   let result = "";
   let index = 0;
@@ -987,7 +1033,7 @@ function createBaseContext(context: BaseExpressionContext): Record<string, unkno
   const vars: Record<string, unknown> = {
     Array: createSafeBuiltin(Array),
     Boolean: createSafeBuiltin(Boolean),
-    Math: createSafeBuiltin(Math),
+    Math: createSafeBuiltin(Math, context.runtime),
     Number: createSafeBuiltin(Number),
     Object: createSafeBuiltin(Object),
     String: createSafeBuiltin(String),
@@ -1011,10 +1057,10 @@ function createBaseContext(context: BaseExpressionContext): Record<string, unkno
     list: (value: unknown): unknown[] => Array.isArray(value) ? value : [value],
     max: Math.max,
     min: Math.min,
-    now: () => toBaseDate(Date.now()),
+    now: () => toBaseDate(context.runtime?.now ?? Date.now()),
     number: (value: unknown) => Number(value),
-    today: () => toBaseDate(moment().startOf("day")),
-    random: Math.random,
+    today: () => toBaseDate(moment(context.runtime?.now).startOf("day")),
+    random: context.runtime?.random ?? Math.random,
     escapeHTML: (value: unknown) => safeString(value)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
@@ -1137,6 +1183,7 @@ function normalizeBasePropertyRecord(context: BaseExpressionContext, source: Rec
 }
 
 function normalizeBasePropertyValue(context: BaseExpressionContext, value: unknown, key?: string): unknown {
+  if (context.linkedInputs && value && typeof value === "object") value = context.linkedInputs.forBase(value);
   if (key && isBaseDateProperty(context, key) && !isEmptyValue(value)) return toBaseDateIfValid(value);
   if (typeof value === "string" && isWikiLinkText(value)) return createBaseLinkValue(context, value);
   if (Array.isArray(value)) return value.map((item) => normalizeBasePropertyValue(context, item));
@@ -1222,7 +1269,7 @@ function createBaseLinkValue(context: BaseExpressionContext, path: unknown, disp
   const rawPath = parsed.target;
   const displayText = display ?? parsed.display ?? rawPath;
   const resolved = resolveBaseFile(context, rawPath, sourcePath);
-  return {
+  const link = {
     path: rawPath,
     resolvedPath: resolved?.path,
     display: displayText,
@@ -1238,6 +1285,8 @@ function createBaseLinkValue(context: BaseExpressionContext, path: unknown, disp
     valueOf: () => rawPath,
     [Symbol.toPrimitive]: (hint: string) => hint === "string" ? safeString(displayText) : rawPath,
   };
+  if (typeof displayText === "string") context.linkedInputs?.links.add(link);
+  return link;
 }
 
 function isBaseFileValue(value: unknown): value is BaseFileValue {

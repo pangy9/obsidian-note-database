@@ -1,3 +1,4 @@
+import type { ViewPagination } from "./ViewPagination";
 import { App, Menu } from "obsidian";
 import { ColumnDef, CreateEntryPosition, RowCreateContext, RowData, ViewConfig } from "../data/types";
 import { isExplicitlySorted } from "../data/ManualOrder";
@@ -16,7 +17,7 @@ import {
 } from "./TableLayout";
 import { TableRowWindow } from "./TableRowWindow";
 import { getSyncedFrozenLayout } from "./TableColumnLayoutSync";
-import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { bindGroupToggle, groupCountText, renderGroupCount, renderGroupExpandControls } from "./GroupExpandControls";
 import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { promptMoveToPosition } from "./modals/MoveToPositionModal";
 import { getMovePositionNeighbors, getMoveTargetNeighbors } from "../data/MovePosition";
@@ -34,6 +35,7 @@ export interface TableGroup {
 }
 
 export interface TableRendererActions {
+  page?: ViewPagination;
   getVisibleColumns(config: ViewConfig, rows: RowData[]): ColumnDef[];
   isRowSelected(row: RowData): boolean;
   toggleRowSelected(row: RowData, selected: boolean, event?: MouseEvent): void;
@@ -114,9 +116,10 @@ export class TableRenderer {
     this.applyTableWidth(table, config, visibleColumns, availableWidth);
     this.renderColgroup(table, config, visibleColumns, availableWidth);
     const frozenLayout = this.getFrozenTableLayout(config, visibleColumns, availableWidth);
-    this.renderHeader(table, config, visibleColumns, rows, frozenLayout);
+    const displayed = this.actions.page?.take(rows) ?? rows;
+    this.renderHeader(table, config, visibleColumns, displayed, frozenLayout);
     const tbody = table.createEl("tbody");
-    this.renderRows(container, tbody, config, rows, visibleColumns, undefined, undefined, undefined, frozenLayout);
+    this.renderRows(container, tbody, config, displayed, visibleColumns, undefined, undefined, undefined, frozenLayout, rows);
     if (!this.actions.hideCreateEntry) {
       this.renderNewRow(tbody, visibleColumns.length + this.getUtilityColumnCount(config), undefined, rows);
     }
@@ -170,8 +173,12 @@ export class TableRenderer {
         bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, collapsed);
       }
       renderGroupLabel(label, config, groupField, group.key, "db-group-title-text");
-      label.createSpan({ cls: "db-group-count", text: String(group.count) });
-      this.actions.renderGroupSummaries?.(stickyInfo, group.rows, config);
+      const count = groupField ? getGroupVisibleCount(config, groupField, group.key, group.rows.length) : group.rows.length;
+      const candidates = collapsed ? [] : group.rows.slice(0, count);
+      const displayed = this.actions.page?.take(candidates, groupField
+        ? { field: groupField, key: group.key, rows: group.rows } : undefined) ?? candidates;
+      renderGroupCount(label, "db-group-count", config, displayed.length, group.count);
+      if (displayed.length) this.actions.renderGroupSummaries?.(stickyInfo, displayed, config);
 
       if (collapsed) continue;
 
@@ -185,11 +192,11 @@ export class TableRenderer {
       tableWrap.style.minWidth = `${this.getTableWidth(config, visibleColumns, availableWidth)}px`;
       this.renderColgroup(table, config, visibleColumns, availableWidth);
       const frozenLayout = this.getFrozenTableLayout(config, visibleColumns, availableWidth);
-      this.renderHeader(table, config, visibleColumns, group.rows, frozenLayout);
+      this.renderHeader(table, config, visibleColumns, displayed, frozenLayout);
       const tbody = table.createEl("tbody");
       if (groupField) this.setupGroupDropTarget(tbody, groupField, group.key);
-      const visibleCount = groupField ? getGroupVisibleCount(config, groupField, group.key, group.rows.length) : group.rows.length;
-      this.renderRows(containerEl, tbody, config, group.rows.slice(0, visibleCount), visibleColumns, groupField, group.key, groups, frozenLayout);
+      this.renderRows(containerEl, tbody, config, displayed, visibleColumns, groupField, group.key, groups, frozenLayout,
+        this.actions.page?.enabled ? group.rows : candidates);
       if (!this.actions.hideCreateEntry) {
         const computedGroup = Boolean(groupField) && isComputedGroupField(config, groupField);
         const defaults = (!computedGroup && groupField) ? this.getGroupDefaults(config, groupField, group.key) : undefined;
@@ -265,7 +272,7 @@ export class TableRenderer {
     if (this.windowed) return false;
     const grouped = container.querySelector<HTMLElement>(":scope > .db-grouped-table");
     if (!grouped) return false;
-    // Group summaries depend on every row in the group. Until their DOM has a
+    // Group summaries depend on the displayed rows. Until their DOM has a
     // dedicated patch path, prefer the normal grouped render over stale totals.
     if (config.summaryRules && config.summaryRules.length > 0) return false;
 
@@ -288,9 +295,10 @@ export class TableRenderer {
       const group = groups[index];
       const header = renderedHeaders[index];
       if (header.getAttribute("data-note-database-group-key") !== group.key) return false;
-      if (header.querySelector<HTMLElement>(".db-group-count")?.textContent !== String(group.count)) return false;
 
       const collapsed = collapsedKeys.has(group.key);
+      const visibleCount = collapsed ? 0 : getGroupVisibleCount(config, groupField, group.key, group.rows.length);
+      if (header.querySelector<HTMLElement>(".db-group-count")?.textContent !== groupCountText(config, visibleCount, group.count)) return false;
       if (header.classList.contains("is-collapsed") !== collapsed) return false;
       if (collapsed) continue;
 
@@ -311,7 +319,6 @@ export class TableRenderer {
         return false;
       }
 
-      const visibleCount = getGroupVisibleCount(config, groupField, group.key, group.rows.length);
       const visibleRows = group.rows.slice(0, visibleCount);
       const renderedRows = Array.from(
         tbody.querySelectorAll<HTMLElement>(":scope > tr[data-note-database-row-path]")
@@ -474,6 +481,7 @@ export class TableRenderer {
       this.applyFrozenCellStyle(selectTh, 0, false);
       const selectInner = selectTh.createDiv({ cls: "db-select-inner" });
       const selectAll = selectInner.createEl("input", { attr: { type: "checkbox" } });
+      selectAll.disabled = !rows.length;
       selectAll.checked = this.actions.areAllRowsSelected(rows);
       selectAll.onchange = () => {
         this.actions.toggleRowsSelected(rows, selectAll.checked);
@@ -532,17 +540,18 @@ export class TableRenderer {
     groupKey?: string,
     groups?: TableGroup[],
     frozenLayout?: FrozenTableLayout,
+    allRows: RowData[] = rows,
   ): void {
     const win = container.ownerDocument.defaultView;
     if (this.rowByPath.size < 200 || !win || typeof win.ResizeObserver !== "function") {
       for (const row of rows) {
-        this.renderRow(tbody, config, row, rows, columns, groupField, groupKey, groups, frozenLayout);
+        this.renderRow(tbody, config, row, allRows, columns, groupField, groupKey, groups, frozenLayout);
       }
       return;
     }
     this.rowWindow ??= new TableRowWindow(container, win, () => this.actions.onRowsMounted?.());
     if (rows.length) {
-      this.renderRow(tbody, config, rows[0], rows, columns, groupField, groupKey, groups, frozenLayout);
+      this.renderRow(tbody, config, rows[0], allRows, columns, groupField, groupKey, groups, frozenLayout);
     }
     this.rowWindow.addBody(tbody, rows.map(row => row.file.path), (path, before) => {
       const latest = this.rowByPath.get(path);
@@ -550,7 +559,7 @@ export class TableRenderer {
         // A rename can precede its debounced refresh. Never show a stale value.
         return tbody.insertBefore(tbody.ownerDocument.createElement("tr"), before);
       }
-      return this.renderRow(tbody, config, latest, rows, columns, groupField, groupKey, groups,
+      return this.renderRow(tbody, config, latest, allRows, columns, groupField, groupKey, groups,
         getSyncedFrozenLayout(tbody) ?? frozenLayout, before);
     });
   }

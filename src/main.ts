@@ -8,7 +8,7 @@ import { RecordReminderSettingsModal, type ReminderRuleModalTarget } from "./vie
 import { RecordReminderInbox } from "./views/modals/RecordReminderInbox";
 import { clearDatabaseNoteReturn } from "./views/DatabaseNoteReturn";
 import type { RecordTitleIconDisplay } from "./views/RecordIconRenderer";
-import { App, Component, FuzzySuggestModal, loadMathJax, MarkdownRenderer, MarkdownView, Modal, Plugin, WorkspaceLeaf, Notice, Platform, TFile, normalizePath, parseYaml, setTooltip, stringifyYaml } from "obsidian";
+import { App, Component, FuzzySuggestModal, loadMathJax, MarkdownRenderer, MarkdownView, Modal, Plugin, WorkspaceLeaf, Notice, Platform, type TAbstractFile, TFile, normalizePath, parseYaml, setTooltip, stringifyYaml } from "obsidian";
 import { makeModalDraggable } from "./views/modals/ModalDrag";
 import { buildChangelogMarkdown } from "./data/ReleaseNotes";
 import { DataSource } from "./data/DataSource";
@@ -40,7 +40,7 @@ import {
 import { collectComputedFieldSamples, collectFileFrontmatterKeys, inferColumnType, getVaultTags, collectUniqueListValues, collectUniqueStringValues } from "./data/FrontmatterScanner";
 import { setLocale, t, getEffectiveLocale } from "./i18n";
 import { absorbTypeFilterIntoRules, combineSourceRuleTrees, getPositiveSourceRules, getRequiredSourceRules, isSourceRuleGroup } from "./data/SourceRules";
-import { refreshVaultPropertyCache } from "./data/VaultProperties";
+import { clearVaultPropertyCache, refreshVaultPropertyCache } from "./data/VaultProperties";
 import { BASE_FILE_FIELD_KEYS, getFileFieldFixedType, isBaseFileField, isFileFieldKey, isReadonlyFileField } from "./data/FileFields";
 import { getFileFieldValue } from "./data/FileFieldObsidian";
 import { hasDateTimeValue, parseDateTimeParts } from "./data/DateTimeFormat";
@@ -91,8 +91,9 @@ export default class NoteDatabasePlugin extends Plugin {
     return leaf?.view instanceof DatabaseView ? leaf.view : null;
   }
   private switchingDatabaseFileView = false;
-  private markdownDatabaseFileBypass = new Map<string, number>();
-  private databaseFileConfigCache = new Map<string, DatabaseConfig>();
+  private markdownDatabaseFileBypass = new WeakMap<WorkspaceLeaf, TFile>();
+  private databaseOpenRequest = 0;
+  private pendingExplicitOpen?: { request: number; source: TFile | null };
   private currentWorkspaceLeaf: WorkspaceLeaf | null = null;
   /** 防抖 timer，防止 file-open / active-leaf-change / layout-change 同时触发导致重复打开 */
   private pendingDatabaseFileOpen: number | null = null;
@@ -103,6 +104,7 @@ export default class NoteDatabasePlugin extends Plugin {
   private readonly commandNameKeys: Record<string, string> = {
     "show-record-reminders": "reminder.inbox",
     "configure-record-reminders": "reminder.configureDatabase",
+    "retry-database-file": "command.retryDatabaseFile",
     "open-dashboard": "command.openDashboard",
     "convert-active-base-to-database": "command.convertBase",
     "show-database-files": "command.showDatabaseFiles",
@@ -236,9 +238,8 @@ export default class NoteDatabasePlugin extends Plugin {
     this.settings.recordReminderPreferences = normalizeRecordReminderPreferences(this.settings.recordReminderPreferences);
     setLocale(this.settings.language);
 
-    // Build our source-rule property picker cache from Obsidian's public metadata cache.
-    // Refreshed below as metadata changes; no dependency on types.json/internal registries.
-    refreshVaultPropertyCache(this.app);
+    // Warm once after layout. An earlier picker can still build the cache on demand.
+    clearVaultPropertyCache();
 
     // Add settings tab
     this.addSettingTab(new SettingsTab(this.app, this));
@@ -246,6 +247,15 @@ export default class NoteDatabasePlugin extends Plugin {
     // Initialize data source
     this.dataSource = new DataSource(this.app);
     this.dataSource.startListening((eventRef) => this.registerEvent(eventRef));
+    this.register(this.dataSource.onDataChanged(({ changes }) => {
+      if (!changes.some(change => change.definitionChanged)) return;
+      this.scheduleDatabaseTabMark();
+      const leaf = this.currentWorkspaceLeaf;
+      const file = this.getLeafFile(leaf);
+      if (leaf && file && leaf.view.getViewType() === "markdown" && changes.some(change =>
+        change.definitionChanged && change.path === file.path && this.dataSource.getDatabaseFileState(file).kind !== "ordinary"
+      )) this.scheduleDatabaseFileViewOpen(file, leaf);
+    }));
     if (Platform.isDesktopApp) {
       this.desktopReminderNotification = new DesktopReminderNotification(
         () => this.app.workspace.containerEl.ownerDocument.defaultView,
@@ -297,6 +307,7 @@ export default class NoteDatabasePlugin extends Plugin {
       this.scheduleDatabaseTabMark();
     }));
     this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => {
+      if (leaf !== this.currentWorkspaceLeaf) this.databaseOpenRequest++;
       this.currentWorkspaceLeaf = leaf;
       if (leaf && this.isDatabasePluginLeaf(leaf)) return;
       const file = this.getLeafFile(leaf) || this.app.workspace.getActiveFile();
@@ -311,27 +322,33 @@ export default class NoteDatabasePlugin extends Plugin {
     this.registerEvent(this.app.metadataCache.on("changed", (file) => {
       if (file.extension !== "md") return;
       this.scheduleVaultPropertyCacheRefresh();
-      this.databaseFileConfigCache.delete(file.path);
+      this.scheduleDatabaseTabMark();
       if (this.isDatabasePluginLeaf(this.currentWorkspaceLeaf)) return;
       const activeFile = this.app.workspace.getActiveFile();
       if (activeFile instanceof TFile && activeFile.path === file.path) {
         this.scheduleDatabaseFileViewOpen(file);
       }
     }));
-    this.registerEvent(this.app.vault.on("create", () => this.scheduleVaultPropertyCacheRefresh()));
+    // Only Markdown supplies properties. Keep folder changes and renames out of Markdown.
+    const refreshForFile = (file: TAbstractFile, oldPath?: string) => {
+      if (!(file instanceof TFile) || file.extension.toLowerCase() === "md" || oldPath?.toLowerCase().endsWith(".md")) {
+        this.scheduleVaultPropertyCacheRefresh();
+      }
+    };
+    this.registerEvent(this.app.vault.on("create", refreshForFile));
     this.registerEvent(this.app.vault.on("delete", (file) => {
-      this.databaseFileConfigCache.delete(file.path);
-      this.scheduleVaultPropertyCacheRefresh();
+      this.scheduleDatabaseTabMark();
+      refreshForFile(file);
     }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-      this.databaseFileConfigCache.delete(oldPath);
-      this.databaseFileConfigCache.delete(file.path);
-      this.scheduleVaultPropertyCacheRefresh();
+      this.scheduleDatabaseTabMark();
+      refreshForFile(file, oldPath);
     }));
     this.registerDomEvent(window.activeDocument, "click", (event) => {
       this.handleDatabaseFileExplorerClick(event);
     }, { capture: true });
     this.app.workspace.onLayoutReady(() => {
+      this.scheduleVaultPropertyCacheRefresh();
       this.computedSyncService?.requestAll();
       this.recordReminderService?.tick();
       void this.maybeShowChangelog();
@@ -342,7 +359,6 @@ export default class NoteDatabasePlugin extends Plugin {
       const file = this.app.workspace.getActiveFile();
       if (file instanceof TFile) this.scheduleDatabaseFileViewOpen(file);
       this.markDatabaseFilesInExplorer();
-      this.scheduleVaultPropertyCacheRefresh();
       // Migrate legacy settings-based databases to files
       const legacyDatabases = this.getLegacySettingsDatabases();
       if (!this.settings.databasesMigrated && legacyDatabases.length > 0) {
@@ -370,21 +386,15 @@ export default class NoteDatabasePlugin extends Plugin {
       (leaf: WorkspaceLeaf) => {
         const state = leaf.getViewState();
         const filePath = (state.state as Record<string, unknown>)?.file as string || "";
-        const file = filePath ? this.app.vault.getAbstractFileByPath(filePath) : null;
-        let configs: DatabaseConfig[] = [];
-        if (file instanceof TFile) {
-          const config = this.getDatabaseFileConfig(file);
-          if (config) configs = [config];
-        }
         return new DatabaseFileDashboardView(
           leaf,
           this.dataSource,
-          configs,
           filePath,
           this.settings.databaseFolder || DEFAULT_SETTINGS.databaseFolder,
           this.settings.statusPresets || DEFAULT_SETTINGS.statusPresets,
           this.settings.defaultStatusPresetId,
           () => this.saveSettings(),
+          file => this.openDatabaseFileAsMarkdown(file, leaf),
         );
       }
     );
@@ -396,7 +406,20 @@ export default class NoteDatabasePlugin extends Plugin {
 
     this.syncRecordReminderRibbon();
 
-    // Add command to open view
+    this.addCommand({
+      id: "retry-database-file",
+      name: t("command.retryDatabaseFile"),
+      callback: async () => {
+        const leaf = this.currentWorkspaceLeaf ?? this.app.workspace.getMostRecentLeaf();
+        const file = this.getLeafFile(leaf);
+        if (!(file instanceof TFile) || file.extension !== "md") return;
+        if (leaf) this.markdownDatabaseFileBypass.delete(leaf);
+        const state = await this.dataSource.verifyDatabaseFile(file, true);
+        if (leaf !== (this.currentWorkspaceLeaf ?? this.app.workspace.getMostRecentLeaf()) || this.getLeafFile(leaf) !== file) return;
+        if (state.kind === "ordinary") new Notice(t("recovery.ordinary"));
+        else if (leaf) await this.openDatabaseFileViewIfNeeded(file, leaf);
+      },
+    });
     this.addCommand({
       id: "open-dashboard",
       name: t("command.openDashboard"),
@@ -550,12 +573,18 @@ export default class NoteDatabasePlugin extends Plugin {
   }
 
   private async openDatabaseFileViewIfNeeded(file: TFile, targetLeaf?: WorkspaceLeaf): Promise<void> {
-    if (this.switchingDatabaseFileView || file.extension !== "md") return;
+    if (this.switchingDatabaseFileView || file.extension !== "md" ||
+        this.pendingExplicitOpen?.source === file) return;
     if (targetLeaf && this.isDatabasePluginLeaf(targetLeaf)) return;
-    const bypassUntil = this.markdownDatabaseFileBypass.get(file.path) || 0;
-    if (Date.now() < bypassUntil) return;
+    const path = file.path;
+    const request = this.databaseOpenRequest;
+    const openedLeaf = targetLeaf || this.findOpenedMarkdownLeaf(path);
+    if (!openedLeaf || this.getLeafFile(openedLeaf) !== file || this.markdownDatabaseFileBypass.get(openedLeaf) === file) return;
+    this.markdownDatabaseFileBypass.delete(openedLeaf);
     if (!(await this.isDatabaseViewFile(file))) return;
-    const openedLeaf = targetLeaf || this.findOpenedMarkdownLeaf(file.path);
+    if (request !== this.databaseOpenRequest || this.getLeafFile(openedLeaf) !== file ||
+      file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file ||
+      (this.currentWorkspaceLeaf && this.currentWorkspaceLeaf !== openedLeaf)) return;
     const duplicateLeaf = this.shouldPreventDuplicateDatabaseFileTabs()
       ? this.findMatchingDatabaseFileLeaf(file.path)
       : null;
@@ -603,19 +632,11 @@ export default class NoteDatabasePlugin extends Plugin {
     if (!path) return;
 
     const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile) || file.extension !== "md" || !this.getDatabaseFileConfig(file)) return;
-
-    const leaf = this.shouldPreventDuplicateDatabaseFileTabs()
-      ? this.findMatchingDatabaseFileLeaf(path)
-      : null;
+    if (!(file instanceof TFile) || file.extension !== "md" || this.dataSource.getDatabaseFileState(file).kind === "ordinary") return;
 
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (leaf) {
-      void this.reuseDatabaseFileLeaf(leaf, path);
-    } else {
-      void this.openDatabaseFileView(file);
-    }
+    void this.openDatabaseFileView(file);
   }
 
   /** Extract the clicked vault path from Obsidian's file explorer tree item. */
@@ -685,37 +706,8 @@ export default class NoteDatabasePlugin extends Plugin {
   }
 
   private async isDatabaseViewFile(file: TFile): Promise<boolean> {
-    if (this.getDatabaseFileConfig(file)) return true;
-    const fm = await this.readFileFrontmatter(file);
-    if (fm?.db_view !== true) return false;
-    const config = this.dataSource.parseDatabaseConfig(fm);
-    if (config) this.databaseFileConfigCache.set(file.path, config);
-    return true;
-  }
-
-  private getDatabaseFileConfig(file: TFile): DatabaseConfig | null {
-    const cached = this.databaseFileConfigCache.get(file.path);
-    if (cached) return cached;
-    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    if (fm?.db_view !== true) return null;
-    const config = this.dataSource.parseDatabaseConfig(fm);
-    if (config) this.databaseFileConfigCache.set(file.path, config);
-    return config;
-  }
-
-  private async readFileFrontmatter(file: TFile): Promise<Record<string, unknown> | null> {
-    try {
-      const content = await this.app.vault.cachedRead(file);
-      const match = content.match(/^\uFEFF?---\s*\n([\s\S]*?)\n---(?:\n|$)/);
-      if (!match) return null;
-      const parsed: unknown = parseYaml(match[1]);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown>
-        : null;
-    } catch (error) {
-      console.error("Note Database: failed to read database file frontmatter", error);
-      return null;
-    }
+    // Known damaged files get a recovery view, never a default database.
+    return (await this.dataSource.verifyDatabaseFile(file)).kind !== "ordinary";
   }
 
   private getLeafFile(leaf: WorkspaceLeaf | null | undefined): TFile | null {
@@ -728,9 +720,8 @@ export default class NoteDatabasePlugin extends Plugin {
     return viewType === DATABASE_VIEW_TYPE || viewType === DATABASE_FILE_VIEW_TYPE;
   }
 
-  private async openDatabaseFileAsMarkdown(file: TFile): Promise<void> {
-    this.markdownDatabaseFileBypass.set(file.path, Date.now() + 1000);
-    const leaf = this.app.workspace.getLeaf(false) || this.app.workspace.getLeaf("tab");
+  private async openDatabaseFileAsMarkdown(file: TFile, leaf: WorkspaceLeaf): Promise<void> {
+    this.markdownDatabaseFileBypass.set(leaf, file);
     await leaf.setViewState({
       type: "markdown",
       state: { file: file.path, mode: "source" },
@@ -765,7 +756,22 @@ export default class NoteDatabasePlugin extends Plugin {
 
   /** Open a database definition file directly as the plugin file view. */
   async openDatabaseFileView(file: TFile): Promise<void> {
-    if (file.extension !== "md" || !(await this.isDatabaseViewFile(file))) {
+    const path = file.path;
+    // A layout event from the old tab is not a new user navigation.
+    const request = ++this.databaseOpenRequest;
+    const sourceLeaf = this.currentWorkspaceLeaf ?? this.app.workspace.getMostRecentLeaf();
+    const source = this.getLeafFile(sourceLeaf);
+    this.pendingExplicitOpen = { request, source };
+    let database: boolean;
+    try {
+      database = file.extension === "md" && await this.isDatabaseViewFile(file);
+    } finally {
+      if (this.pendingExplicitOpen?.request === request) this.pendingExplicitOpen = undefined;
+    }
+    if (request !== this.databaseOpenRequest || this.getLeafFile(sourceLeaf) !== source ||
+        sourceLeaf !== (this.currentWorkspaceLeaf ?? this.app.workspace.getMostRecentLeaf()) ||
+        file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) return;
+    if (!database) {
       await this.app.workspace.getLeaf("tab").openFile(file);
       return;
     }
@@ -3050,15 +3056,11 @@ private findOpenDatabaseFileView(sourcePath: string): DatabaseView | null {
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view as unknown as { file?: TFile; containerEl?: HTMLElement };
       const file = view.file;
-      const fm = file instanceof TFile
-        ? this.app.metadataCache.getFileCache(file)?.frontmatter
-        : undefined;
-      const isDatabaseFile = file instanceof TFile && fm?.["db_view"] === true;
-      applyTabState(leaf, isDatabaseFile, view?.containerEl);
+      applyTabState(leaf, file instanceof TFile && this.dataSource.getDatabaseFileState(file).kind === "ready", view?.containerEl);
     }
     for (const leaf of this.app.workspace.getLeavesOfType(DATABASE_FILE_VIEW_TYPE)) {
-      const view = leaf.view as unknown as { containerEl?: HTMLElement };
-      applyTabState(leaf, true, view?.containerEl);
+      const file = this.getLeafFile(leaf);
+      applyTabState(leaf, !!file && this.dataSource.getDatabaseFileState(file).kind === "ready", leaf.view.containerEl);
     }
     // 标记文件列表中的数据库文件
     this.markDatabaseFilesInExplorer();
@@ -3075,10 +3077,7 @@ private findOpenDatabaseFileView(sourcePath: string): DatabaseView | null {
         const path = self?.getAttribute("data-path");
         if (!path) continue;
         const file = this.app.vault.getAbstractFileByPath(path);
-        const fm = file instanceof TFile && file.extension === "md"
-          ? this.app.metadataCache.getFileCache(file)?.frontmatter
-          : undefined;
-        const isDb = file instanceof TFile && fm?.["db_view"] === true;
+        const isDb = file instanceof TFile && this.dataSource.getDatabaseFileState(file).kind === "ready";
 
         const existingBadge = item.querySelector(".nav-file-tag.note-database-tag");
         if (isDb && !existingBadge) {
@@ -3168,6 +3167,7 @@ private findOpenDatabaseFileView(sourcePath: string): DatabaseView | null {
       window.clearTimeout(this.pendingVaultPropertyRefresh);
       this.pendingVaultPropertyRefresh = null;
     }
+    this.databaseOpenRequest++;
     if (this.pendingDatabaseFileOpen !== null) {
       window.clearTimeout(this.pendingDatabaseFileOpen);
       this.pendingDatabaseFileOpen = null;

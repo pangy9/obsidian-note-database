@@ -11,6 +11,11 @@ import { t } from "../i18n";
 
 export type SortDirection = "asc" | "desc";
 
+function isSortEmpty(value: unknown): boolean {
+  return value == null || (typeof value === "string" && !value.trim())
+    || (Array.isArray(value) && value.every(item => item == null || (typeof item === "string" && !item.trim())));
+}
+
 export class QueryEngine {
   /**
    * Sort rows by a column.
@@ -20,10 +25,7 @@ export class QueryEngine {
     column: ColumnDef,
     direction: SortDirection
   ): RowData[] {
-    return [...rows].sort((a, b) => {
-      const cmp = this.compareRowsByColumn(a, b, column);
-      return direction === "asc" ? cmp : -cmp;
-    });
+    return this.sortByRules(rows, [column], [{ field: column.key, direction }]);
   }
 
   sortByRules(rows: RowData[], columns: ColumnDef[], rules: SortRule[]): RowData[] {
@@ -32,39 +34,32 @@ export class QueryEngine {
     return [...rows].sort((a, b) => {
       for (const rule of rules) {
         const col = columnMap.get(rule.field);
-        if (col?.type === "select" || col?.type === "status" || col?.type === "multi-select") {
-          const cmp = this.compareRowsByColumn(a, b, col);
-          if (cmp !== 0) return rule.direction === "asc" ? cmp : -cmp;
-          continue;
+        const left = this.getFieldValue(a, rule.field, col);
+        const right = this.getFieldValue(b, rule.field, col);
+        // Check raw values before coercion. Missing, 0 and false can compare
+        // equal in automatic mode, but only the missing value is blank.
+        if (rule.emptyPosition === "first" || rule.emptyPosition === "last") {
+          const aEmpty = isSortEmpty(left);
+          const bEmpty = isSortEmpty(right);
+          if (aEmpty !== bEmpty) return aEmpty === (rule.emptyPosition === "first") ? -1 : 1;
+          if (aEmpty) continue;
         }
-        const va = col ? this.getSortValue(a, col) : this.getFieldValue(a, rule.field);
-        const vb = col ? this.getSortValue(b, col) : this.getFieldValue(b, rule.field);
-        const left = va == null ? "" : va as number | string;
-        const right = vb == null ? "" : vb as number | string;
-        const cmp = left < right ? -1 : left > right ? 1 : 0;
+        const cmp = this.compareSortValues(left, right, col);
         if (cmp !== 0) return rule.direction === "asc" ? cmp : -cmp;
       }
       return 0;
     });
   }
 
-  private compareRowsByColumn(a: RowData, b: RowData, column: ColumnDef): number {
-    if (column.type === "select" || column.type === "status") {
-      return this.compareOptionValues(
-        stringifyValue(this.getFieldValue(a, column.key, column)),
-        stringifyValue(this.getFieldValue(b, column.key, column)),
-        this.getComparableOptionValues(column)
-      );
+  private compareSortValues(left: unknown, right: unknown, column?: ColumnDef): number {
+    if (column?.type === "select" || column?.type === "status") {
+      return this.compareOptionValues(stringifyValue(left), stringifyValue(right), this.getComparableOptionValues(column));
     }
-    if (column.type === "multi-select") {
-      return compareMultiSelect(
-        this.getFieldValue(a, column.key, column),
-        this.getFieldValue(b, column.key, column),
-        this.getComparableOptionValues(column)
-      );
+    if (column?.type === "multi-select") {
+      return compareMultiSelect(left, right, this.getComparableOptionValues(column));
     }
-    const va = this.getSortValue(a, column);
-    const vb = this.getSortValue(b, column);
+    const va = column ? this.getSortValue(left, column) : (left ?? "") as number | string;
+    const vb = column ? this.getSortValue(right, column) : (right ?? "") as number | string;
     return va < vb ? -1 : va > vb ? 1 : 0;
   }
 
@@ -172,8 +167,8 @@ export class QueryEngine {
     });
   }
 
-  private getSortValue(row: RowData, col: ColumnDef): number | string {
-    const val = normalizeDateColumnValue(this.getFieldValue(row, col.key, col), col.type);
+  private getSortValue(raw: unknown, col: ColumnDef): number | string {
+    const val = normalizeDateColumnValue(raw, col.type);
     if (val == null) return "";
     if (col.type === "number" || col.type === "currency") {
       return typeof val === "number" ? val : parseFloat(stringifyValue(val)) || 0;

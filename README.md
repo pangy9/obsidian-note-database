@@ -35,7 +35,7 @@ Edit frontmatter in place, save several views of the same notes, and keep every 
 - **Visual presentation:** use database/record icons, database/card covers, inline Markdown, option colors, number styles, and conditional formatting.
 - **Summaries and charts:** aggregate the current result, show several summaries in groups, and inspect the notes behind a chart value.
 - **Formulas, Relations, and Rollups:** calculate properties safely, connect notes with Obsidian wikilinks, and derive count, sum, average, or list values.
-- **Native Obsidian links:** use `file.*` metadata and the core Page preview plugin for record titles, Relations, and internal links inside text.
+- **Link previews and app links** Preview related notes with Obsidian’s Page preview plugin or open a Zotero item directly from an inline Markdown link.
 - **Date planning:** drag and resize date or time ranges in month/week/day calendars and day/week/month/quarter timelines.
 - **Embedding and portability:** place database views in notes (read-only by default, with optional editing), resize the embedded block, copy or export data, and convert Obsidian `.base` files.
 - **Local and private:** no cloud data copy and no external transmission of vault content, metadata, formulas, or settings.
@@ -69,12 +69,12 @@ A database never duplicates your notes — the eight views are just different le
 | ![Calendar month view](assets/screenshots/calendar-view-month.png) | ![Calendar week view](assets/screenshots/calendar-view-week.png) |
 | Arrange all-day and multi-day records in a monthly overview. | Work with all-day and timed records on a detailed weekly grid. |
 
-## New in 1.3.5
+## New in 1.3.6
 
-- **Expand or collapse all groups** from the grouping menu. You can also hold Alt (Option on Mac) and click a group arrow to expand or collapse all groups at that level. Board columns and subgroups work independently.
-- **Hide toolbar counts** by turning off “Show toolbar counts” in the plugin settings. This hides the counts for filters, sorts, and visible properties. Pending refresh indicators stay visible.
-- **Large tables and PDFs** load more smoothly together, including when embedded in the same note. Large tables render rows near the viewport first. Selecting and copying across screens still includes the entire range.
-- **Open app links** in inline Markdown fields to view a Zotero item, jump to an Obsidian note, or compose an email. You can still double-click a table cell to edit it.
+- **Load in batches** Choose how many records to load at a time under Display and loading. Select Load more to continue. Overall totals include all matches, while group totals include only displayed records. You can also set a default for new views.
+- **Sort empty values** Each sort rule can put empty values and notes with a missing property first or last. Auto keeps the existing sort order.
+- **Faster formulas** Editing one note recalculates just that note when the formula depends only on its own properties. Cross-note formulas and rollups still update affected results.
+- **Sync and saving** Note Database rechecks database definitions after sync and pauses affected writes when a definition is incomplete. This helps prevent older settings from overwriting newer changes.
 
 ## Task reminders, continuous timeline, and view settings
 
@@ -92,6 +92,8 @@ A database never duplicates your notes — the eight views are just different le
 | --- |
 | ![Customize which view settings move under More](assets/screenshots/en-1.3.4-view-settings.png) |
 | Choose which settings to put under More, then preview the layout before saving. |
+
+Turn off “Show toolbar counts” in the plugin settings to hide the counts for filters, sorts, and visible properties. Pending refresh indicators stay visible.
 
 ## Local workflows with buttons
 
@@ -117,19 +119,23 @@ Six built-in starters preset the properties, views, icons, and covers, with opti
 | ![Quick capture dialog](assets/screenshots/en-1.3.0-quick-form.png) | ![Built-in database starter picker](assets/screenshots/en-1.3.0-starters.png) |
 | Open a form without leaving the current view. A failed submission keeps the entered values. | Start with a workflow, its properties and views, and optional sample notes; then customize everything in your vault. |
 
-## Native Obsidian link previews
+## Preview notes and open app links
 
-Internal links reuse the core Page preview plugin and honor your modifier-key settings.
+Click a link in an inline Markdown field to open a Zotero item, jump to an Obsidian note, or compose an email. To edit the link in a table, double-click the cell.
 
 | Page preview opened from a record link |
 | --- |
 | ![Obsidian Page Preview opened from a record link](assets/screenshots/en-1.2.7-page-preview.png) |
 
-Enable Obsidian's core **Page preview** plugin first. Preview works on record titles, Relation properties, clickable `file.*` metadata, text properties in Link display mode, and internal links or `[[wikilinks]]` in inline-Markdown text/computed-text properties. Table, Board, Gallery, List, Calendar, Timeline, the record detail panel, database-file views, and embedded views share the same behavior.
+To preview internal links on hover, enable Obsidian’s core **Page preview** plugin. Previews follow your modifier-key settings and work on record titles, Relation properties, clickable `file.*` metadata, text properties in Link display mode, and internal links or `[[wikilinks]]` in text and computed text rendered as inline Markdown.
+
+Previews work the same way in Table, Board, Gallery, List, Calendar, Timeline, and the record detail panel, whether you open the database file or embed a view in a note.
 
 ## Edit many notes without opening them
 
 Field-aware editors cover text, numbers, currency, dates, checkboxes, selects, multi-selects, statuses, and file names. Table workflows include range selection, copy/paste, fill, overflow row creation, safe file renaming, and single-step undo.
+
+Large tables render rows near the viewport first. When a selection spans several screens, copying still includes the entire range.
 
 | Typed bulk editing | Inline Markdown and number displays |
 | --- | --- |
@@ -142,6 +148,8 @@ Field-aware editors cover text, numbers, currency, dates, checkboxes, selects, m
 | Confirm the display name, frontmatter key, and property type from every creation entry point. |
 
 ## Organize, highlight, and summarize
+
+Choose “Collapse all” or “Expand all” from the grouping menu. You can also hold `Alt` (`Option` on Mac) and click a group arrow to toggle all groups at that level. Board columns and subgroups work independently.
 
 | Conditional formatting | Group summaries |
 | --- | --- |

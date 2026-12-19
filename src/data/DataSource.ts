@@ -1,3 +1,5 @@
+import { assertWriteValid } from "./WriteValidity";
+import { classifyDefinition, completeSourceRules, databaseFields, hasDefinitionMarker, inspectDefinition, sameDefinition, usableDatabaseShape, type DefinitionState } from "./DatabaseDefinition";
 import { copyPersistedFilters, copyPersistedViewStates } from "./FilterRules";
 import { TFile, Vault, MetadataCache, App, Notice, normalizePath, parseYaml, stringifyYaml, EventRef, getAllTags } from "obsidian";
 import { ChartReferenceLine, ColumnDef, ConditionalFormatRule, DatabaseConfig, DateGroupMode, NewRecordTemplateConfig, RecordSchema, SortRule, SourceRule, ViewConfig } from "./types";
@@ -12,10 +14,10 @@ import { fileHasLink, getFileFieldValue } from "./FileFieldObsidian";
 import { absorbTypeFilterIntoRules, getSourceRuleTree, matchesBaseSourceType, matchesSourceRuleTree, parseSourceRuleTree, sourceRuleContainsValue, sourceRuleValuesLooseEqual, sourceRuleValuesStrictEqual } from "./SourceRules";
 import { linkDatabaseSchema } from "./ColumnConfig";
 import { cloneFrontmatter, cloneFrontmatterValue, diffFrontmatter } from "./FrontmatterOverride";
-import { applyFrontmatterWrites, applyViewDefDatabasePatch, configsDeepEqual, mergeFrontmatterDesired, reconcileFrontmatterDesired, verifyFrontmatterExpect } from "./FrontmatterPatch";
+import { applyFrontmatterWrites, applyViewDefDatabasePatch, configsDeepEqual, configsSemanticEqual, mergeFrontmatterDesired, reconcileFrontmatterDesired, verifyFrontmatterExpect } from "./FrontmatterPatch";
 import { resolveRenamedRecordCache } from "./RecordCacheResolution";
 import { PathTaskQueue } from "./PathTaskQueue";
-import { parseDiskFrontmatter, runBoundedReconcilePool, runDiskReconcileTask, type DiskReconcileTaskDeps, type DiskReconcileOutcome } from "./DiskReconcile";
+import { parseDiskFrontmatter, runBoundedReconcilePool, runDiskReconcileTask, type DiskReconcileTaskDeps } from "./DiskReconcile";
 import { ReconcileScheduler } from "./ReconcileScheduler";
 import type { FrontmatterKeySnapshot, FrontmatterWrite } from "./RenameTransaction";
 import { t } from "../i18n";
@@ -38,6 +40,8 @@ export type DataChangeKind = "changed" | "created" | "deleted" | "renamed";
 export type DataChangeOrigin = "plugin" | "external";
 type DataChangeSignal = "metadata" | "vault";
 export interface DataChange {
+  definitionChanged?: boolean;
+  discoveryOnly?: boolean;
   kind: DataChangeKind;
   path: string;
   oldPath?: string;
@@ -53,6 +57,12 @@ export type FrontmatterMutator = (frontmatter: Record<string, unknown>) => void;
 export interface DataWriteContext {
   sourceInstanceId?: string;
   assertWritable?: () => void;
+}
+
+/** Scoped to one reversible command. A rollback must address the exact file written by its forward step. */
+export interface TransactionFiles {
+  files: Map<string, TFile>;
+  compensating: boolean;
 }
 
 interface OwnedWriteCredit {
@@ -98,6 +108,13 @@ export class DataSource {
     metadataEvents: OwnedWriteCredit[];
     vaultEvents: OwnedWriteCredit[];
   }>();
+  private viewWriteScopes = new Map<string, { path: () => string | undefined; id?: () => string | undefined }>();
+  private definitionStates = new WeakMap<TFile, DefinitionState>();
+  private verifiedStamps = new WeakMap<TFile, string>();
+  private pendingDefinitionWrites = new WeakMap<TFile, Record<string, unknown>>();
+  private pendingDatabaseIds = new WeakMap<TFile, string>();
+  private definitionProbes = new WeakMap<TFile, Promise<DefinitionState>>();
+  private definitionRevisions = new WeakMap<TFile, number>();
   private recordCache: Map<string, NoteRecord> | null = null;
   private frontmatterOverrides = new Map<string, { values: Record<string, FrontmatterKeySnapshot>; expiresAt: number }>();
   private viewDefOverrides = new Map<string, { config: DatabaseConfig; rawPayload: unknown; expiresAt: number }>();
@@ -125,8 +142,17 @@ export class DataSource {
       // 登记失败门控：读驱动的 cleanup 不再对该路径反复调度（避免无限重试）；
       // modify/metadata/手动刷新等新证据会清除门控重新调度。
       this.reconcileFailedPaths.add(path);
+      const file = this.vault.getAbstractFileByPath(path);
+      const state = file instanceof TFile ? this.definitionStates.get(file) : undefined;
+      if (file instanceof TFile && state?.kind === "checking") {
+        this.definitionStates.set(file, { ...state, kind: "blocked" });
+        this.queuePendingChange({ kind: "changed", path, origin: "external", definitionChanged: true });
+        return;
+      }
       console.error(`Note Database: disk reconcile failed after retries for ${path}`);
-      new Notice(t("errors.refreshFailed"));
+      if (this.frontmatterOverrides.has(path) || this.viewDefOverrides.has(path)) {
+        new Notice(t("errors.refreshFailed"));
+      }
     },
     onScheduleError: (path, error) => {
       console.warn(`Note Database: disk reconcile error for ${path}`, error);
@@ -165,6 +191,11 @@ export class DataSource {
    */
   private enqueueReadTask(path: string, task: () => Promise<void>): Promise<void> {
     return this.pathTasks.enqueue(path, task);
+  }
+
+  /** Wait behind an in-flight disk check without starting another read or retry loop. */
+  async waitForPendingRead(path: string): Promise<void> {
+    if (this.pathTasks.has(path)) await this.enqueueReadTask(path, async () => {});
   }
 
   onDataChanged(cb: DataChangeCallback): () => void {
@@ -221,6 +252,29 @@ export class DataSource {
       // 若直接 delete 会回到 cost）。只在 cache 确实追平期望状态时移除对应 key/条目。
       this.reconcileFrontmatterOverride(file);
       this.reconcileViewDefOverride(file);
+      const verified = this.definitionStates.get(file);
+      const cached = this.metadataCache.getFileCache(file)?.frontmatter;
+      const pending = this.pendingDefinitionWrites.get(file);
+      const known = verified?.kind === "ready" ? verified.frontmatter : this.recordCache?.get(file.path)?.frontmatter;
+      const stampChanged = this.verifiedStamps.has(file) && this.verifiedStamps.get(file) !== this.fileStamp(file);
+      // A host can emit changed before processFrontMatter resolves. Compare the actual payload,
+      // not just a credit or mtime. A late empty cache cannot replace a verified snapshot.
+      const ownEcho = cached && pending && sameDefinition(pending, cached);
+      const differs = known?.db_view === true && (!cached || !sameDefinition(known, cached));
+      if (!ownEcho && (
+        stampChanged || (differs && (!verified || (cached && Object.keys(cached).length > 0)))
+        || (verified?.kind === "ordinary" && cached && hasDefinitionMarker(cached))
+        || (verified?.kind === "blocked" && typeof cached?.db_view === "boolean")
+      )) {
+        // An old cache can arrive with a new timestamp, including for our own commit.
+        // Only a disk read can verify the new stamp. Preserve a pending CAS rollback.
+        const overlay = this.viewDefOverrides.get(file.path);
+        const delayed = overlay && (!cached || !Object.keys(cached).length ||
+          (cached.db_view === true && safeString((cached.database as Record<string, unknown> | undefined)?.id) === overlay.config.id));
+        if (!pending && !delayed && (!verified || (stampChanged && differs))) this.invalidateDefinition(file);
+        this.reconcileFailedPaths.delete(file.path);
+        this.reconcileScheduler.schedule(file.path);
+      }
       // 事件处理后仍有待对账状态（overlay 未追平 / view-def 未交接）→ 不能就此罢手，
       // 保留磁盘对账兜底：磁盘即真相，最终由它完成交接或让外部修改接管。
       if (this.frontmatterOverrides.has(file.path) || this.viewDefOverrides.has(file.path)) {
@@ -243,7 +297,14 @@ export class DataSource {
       // before notifying computed sync and reminders, which scan the vault.
       // Creation, deletion and renames still affect link resolution below.
       if (!(file instanceof TFile) || file.extension !== "md") return;
-      this.scheduleNotify("changed", file.path, undefined, "vault");
+      const origin = this.scheduleNotify("changed", file.path, undefined, "vault");
+      if (origin === "external") {
+        this.invalidateDefinition(file);
+        if (this.definitionStates.get(file)?.kind === "checking") {
+          this.queuePendingChange({ kind: "changed", path: file.path, origin, definitionChanged: true });
+        }
+        this.bumpPathGeneration(file.path);
+      }
       // 新的磁盘证据到达：此前最终失败的对账路径重新获得调度资格。
       this.reconcileFailedPaths.delete(file.path);
       this.overlayExpiryWarned.delete(file.path);
@@ -256,10 +317,14 @@ export class DataSource {
     track(this.vault.on("delete", (file) => {
       this.recordCache?.delete(file.path);
       this.reconcileScheduler.invalidate(file.path);
+      this.viewDefOverrides.delete(file.path);
+      this.frontmatterOverrides.delete(file.path);
+      this.reconcileFailedPaths.delete(file.path);
       // 同路径重建会产生新 TFile 实例：推进代数使在途读取（基于旧实例捕获）失去发布权限。
       this.bumpPathGeneration(file.path);
       this.notifyRecordIdentityChange({ kind: "deleted", path: file.path });
       this.scheduleNotify("deleted", file.path, undefined, "vault");
+      this.ownedPathUntil.delete(file.path);
     }));
     track(this.vault.on("rename", (file, oldPath) => {
       // rename 不改变文件内容：旧路径记录即权威值，传给 refreshCachedRecord——
@@ -269,6 +334,10 @@ export class DataSource {
       this.recordCache?.delete(oldPath);
       this.reconcileScheduler.invalidate(oldPath);
       this.bumpPathGeneration(oldPath);
+      if (file instanceof TFile) {
+        this.definitionProbes.delete(file);
+        if (this.definitionStates.get(file)?.kind === "checking") this.reconcileScheduler.schedule(file.path);
+      }
       this.refreshCachedRecord(file, previousRecord?.frontmatter);
       // Bug 5: 迁移 optimistic overrides old→new（不清除，否则丢掉等待 metadata cache 接管
       // 的 frontmatter——新创建文件被快速重命名时尤其关键）。
@@ -303,6 +372,7 @@ export class DataSource {
     this.eventRefs = [];
     this.listeners = [];
     this.recordIdentityListeners.clear();
+    this.viewWriteScopes.clear();
     this.viewConfigListeners = [];
     this.pendingChanges.clear();
     this.ownedPathUntil.clear();
@@ -322,7 +392,7 @@ export class DataSource {
     const prefix = normalizedFolder ? (normalizedFolder.endsWith("/") ? normalizedFolder : normalizedFolder + "/") : "";
     return this.getCachedRecords()
       .filter((record) => !prefix || record.file.path.startsWith(prefix))
-      .filter((r) => r.frontmatter["db_view"] !== true);
+      .filter(record => this.isRecord(record.file, record.frontmatter));
   }
 
   /** Query records using database-level config (sourceFolder, sourceRules) */
@@ -353,11 +423,26 @@ export class DataSource {
     this.recordCache = null;
   }
 
+  private isRecord(file: TFile, fm: Record<string, unknown>): boolean {
+    const verified = this.definitionStates.get(file);
+    return file.extension === "md" && !hasDefinitionMarker(fm)
+      && (!verified || verified.kind === "ordinary") && !this.viewDefOverrides.has(file.path);
+  }
+
+  private assertRecordTarget(file: TFile, fm: Record<string, unknown>): void {
+    if (hasDefinitionMarker(fm) && this.getDatabaseFileState(file).kind === "ordinary") {
+      // The host write lock saw a definition ahead of metadata. Stop treating it as a row now.
+      this.suspendDefinition(file, { kind: "checking", reason: "read" });
+      this.reconcileScheduler.schedule(file.path);
+    }
+    assertWriteValid(() => this.isRecord(file, fm));
+  }
+
   private createRecordDatabaseMatcher(db: DatabaseConfig): (record: NoteRecord) => boolean {
     const effectiveRules = this.getEffectiveSourceRules(db);
     const sourceRuleTree = getSourceRuleTree(db.sourceRuleTree, effectiveRules, db.sourceLogic);
     return (record) => {
-      if (record.file.extension !== "md" || record.frontmatter["db_view"] === true) return false;
+      if (!this.isRecord(record.file, record.frontmatter)) return false;
       if (db.sourceFolder && !this.isInFolder(record.file, db.sourceFolder)) return false;
       if (sourceRuleTree && !matchesSourceRuleTree(
         sourceRuleTree,
@@ -390,6 +475,7 @@ export class DataSource {
     mutator: FrontmatterMutator,
     context?: DataWriteContext
   ): Promise<void> {
+    if (context?.sourceInstanceId) context = this.scopedWrite(context);
     return this.enqueueWrite(file.path, async () => {
       let updates: Record<string, unknown> | null = null;
       // 写回调内捕获完成后的独立快照：持久化成功后发布为 recordCache 基础值
@@ -399,8 +485,10 @@ export class DataSource {
         await this.app.fileManager.processFrontMatter(file, (fm) => {
           context?.assertWritable?.();
           const frontmatter = fm as Record<string, unknown>;
+          this.assertRecordTarget(file, frontmatter);
           const before = cloneFrontmatter(frontmatter);
           mutator(frontmatter);
+          assertWriteValid(() => !hasDefinitionMarker(frontmatter));
           updates = diffFrontmatter(before, frontmatter);
           after = cloneFrontmatter(frontmatter);
         });
@@ -436,13 +524,18 @@ export class DataSource {
   }
 
   /** Create a new note in a folder with the given frontmatter */
-  async createNote(
+  async createNote(...args: Parameters<DataSource["createNoteWithRollback"]>): Promise<TFile> {
+    return (await this.createNoteWithRollback(...args)).file;
+  }
+
+  async createNoteWithRollback(
     folderPath: string,
     filename: string,
     frontmatter: Record<string, unknown>,
     context?: DataWriteContext,
     body = "",
-  ): Promise<TFile> {
+  ): Promise<{ file: TFile; rollback: () => Promise<void> }> {
+    if (context?.sourceInstanceId) context = this.scopedWrite(context);
     const yaml = stringifyYaml(frontmatter).trim();
     const content = "---\n" + yaml + "\n---\n\n" + body.replace(/^\r?\n+/, "");
     const safeFilename = filename.replace(/[\\/]/g, "-").trim() || "Untitled";
@@ -450,6 +543,7 @@ export class DataSource {
     await this.ensureFolder(folder);
     const basePath = normalizePath(folder ? `${folder}/${safeFilename}.md` : `${safeFilename}.md`);
     const path = this.getAvailablePath(basePath);
+    context?.assertWritable?.();
     const credit = this.markOwnedPath(path, context?.sourceInstanceId);
     let file: TFile;
     try {
@@ -464,7 +558,9 @@ export class DataSource {
         frontmatter: cloneFrontmatter(frontmatter),
       });
     }
-    return file;
+    return { file, rollback: async () => {
+      await this.patchNoteExistence(path, content, null, file, { sourceInstanceId: context?.sourceInstanceId });
+    } };
   }
 
   /** Prepare exact creation content/path without writing, for reversible operations. */
@@ -480,6 +576,8 @@ export class DataSource {
   /** Exact create/delete for reversible operations. Never overwrites an occupied path.
    * Plugin writes share this queue; an external filesystem writer is not locked by it. */
   async patchNoteExistence(path: string, before: string | null, after: string | null, expectedFile: TFile | null, context?: DataWriteContext): Promise<TFile | null> {
+    // Transaction callers distinguish forward steps from compensation. Keep their guard
+    // and the file/content checks below independent of the current UI selection.
     if ((before === null) === (after === null)) throw new Error("Expected a create/delete transition");
     let result: TFile | null = null;
     await this.enqueueWrite(path, async () => {
@@ -542,11 +640,13 @@ export class DataSource {
 
   /** 复制笔记全文(frontmatter + body)到同目录,返回新文件。nameSuffix 如 "copy"/"副本"。 */
   async duplicateNote(file: TFile, nameSuffix: string, context?: DataWriteContext): Promise<TFile> {
+    if (context?.sourceInstanceId) context = this.scopedWrite(context);
     const content = await this.app.vault.read(file);
     const copyName = `${file.basename} ${nameSuffix}`;
     const parent = file.parent;
     const basePath = normalizePath(parent && parent.path ? `${parent.path}/${copyName}.md` : `${copyName}.md`);
     const path = this.getAvailablePath(basePath);
+    context?.assertWritable?.();
     const credit = this.markOwnedPath(path, context?.sourceInstanceId);
     let copy: TFile;
     try {
@@ -571,6 +671,8 @@ export class DataSource {
 
   /** Move a note to trash instead of deleting permanently. */
   async trashNote(file: TFile, context?: DataWriteContext): Promise<void> {
+    if (context?.sourceInstanceId) context = this.scopedWrite(context);
+    context?.assertWritable?.();
     const credit = this.markOwnedPath(file.path, context?.sourceInstanceId);
     try {
       await this.app.fileManager.trashFile(file);
@@ -597,6 +699,8 @@ export class DataSource {
   }
 
   async renameNote(file: TFile, newPath: string, context?: DataWriteContext): Promise<void> {
+    if (context?.sourceInstanceId) context = this.scopedWrite(context);
+    context?.assertWritable?.();
     const oldCredit = this.markOwnedPath(file.path, context?.sourceInstanceId);
     const newCredit = this.markOwnedPath(newPath, context?.sourceInstanceId);
     try {
@@ -606,6 +710,114 @@ export class DataSource {
       this.releaseOwnedCredit(newPath, newCredit);
       throw error;
     }
+  }
+
+  /** Synchronous and free of migrations or file reads, including during explorer redraw. */
+  getDatabaseFileState(file: TFile): DefinitionState {
+    if (file.extension !== "md" || this.dataSourceDestroyed) return { kind: "ordinary" };
+    const verified = this.definitionStates.get(file);
+    if (verified?.kind === "checking" || verified?.kind === "blocked") return verified;
+    const override = this.viewDefOverrides.get(file.path);
+    if (override) {
+      const base = verified?.kind === "ready" ? verified.frontmatter : this.metadataCache.getFileCache(file)?.frontmatter;
+      return { kind: "ready", frontmatter: { ...base, db_view: true, database: override.rawPayload } };
+    }
+    if (verified) return verified;
+    const record = this.recordCache?.get(file.path);
+    const fm = record?.file === file ? record.frontmatter : this.metadataCache.getFileCache(file)?.frontmatter;
+    return fm ? classifyDefinition(fm) : { kind: "ordinary" };
+  }
+
+  /** Coalesce layout, file-open and restored tab requests. A probe never seeds the vault. */
+  async verifyDatabaseFile(file: TFile, force = false): Promise<DefinitionState> {
+    const path = file.path;
+    if (file.extension !== "md" || this.dataSourceDestroyed || this.vault.getAbstractFileByPath(path) !== file) {
+      return { kind: "ordinary" };
+    }
+    const active = this.definitionProbes.get(file);
+    if (active) return active;
+    const state = this.getDatabaseFileState(file);
+    if (!force && (this.verifiedStamps.get(file) === this.fileStamp(file)
+      || (state.kind === "checking" && this.reconcileScheduler.has(path)))) return state;
+    if (force) {
+      this.reconcileFailedPaths.delete(path);
+      this.reconcileScheduler.invalidate(path);
+    }
+    const probe = this.runDiskReconcile(path, true).then(success => {
+      if (this.dataSourceDestroyed || file.path !== path || this.vault.getAbstractFileByPath(path) !== file) {
+        return { kind: "ordinary" } as const;
+      }
+      if (!success) this.reconcileScheduler.retryAfterFailure(path);
+      return this.getDatabaseFileState(file);
+    });
+    this.definitionProbes.set(file, probe);
+    try {
+      return await probe;
+    } finally {
+      if (this.definitionProbes.get(file) === probe) this.definitionProbes.delete(file);
+    }
+  }
+
+  private fileStamp(file: TFile): string {
+    return `${file.stat?.mtime ?? 0}:${file.stat?.size ?? 0}`;
+  }
+
+  private invalidateDefinition(file: TFile): void {
+    this.definitionProbes.delete(file);
+    this.verifiedStamps.delete(file);
+    if (this.getDatabaseFileState(file).kind !== "ordinary") {
+      this.pendingDatabaseIds.delete(file);
+      this.definitionStates.set(file, { kind: "checking", reason: "read" });
+      this.definitionRevisions.set(file, (this.definitionRevisions.get(file) ?? 0) + 1);
+    } else {
+      this.definitionStates.delete(file);
+    }
+  }
+
+  registerViewWriteScope(instanceId: string, path: () => string | undefined, id?: () => string | undefined): () => void {
+    this.viewWriteScopes.set(instanceId, { path, id });
+    return () => { this.viewWriteScopes.delete(instanceId); };
+  }
+
+  private scopedWrite(context?: DataWriteContext): DataWriteContext | undefined {
+    const scope = context?.sourceInstanceId && this.viewWriteScopes.get(context.sourceInstanceId);
+    if (!scope) return context;
+    const path = scope.path();
+    const id = scope.id?.();
+    const valid = path ? this.definitionWriteGuard(path, id) : () => false;
+    return {
+      ...context,
+      assertWritable: () => {
+        context?.assertWritable?.();
+        assertWriteValid(() => scope.path() === path && scope.id?.() === id && valid());
+      },
+    };
+  }
+
+  /** Capture identity and revision when work is scheduled, including writes to other files. */
+  definitionWriteGuard(path: string, expectedId?: string, allowBodyChange = false): () => boolean {
+    const file = this.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) return () => false;
+    const revision = this.definitionRevisions.get(file);
+    let confirmed: Record<string, unknown> | undefined;
+    const currentId = () => {
+      // Unverified records are immutable snapshots. Do not re-parse the schema for every row.
+      const cached = this.recordCache?.get(path);
+      if (!confirmed || cached?.file !== file || cached.frontmatter !== confirmed ||
+          this.definitionStates.has(file) || this.viewDefOverrides.has(path) || this.dataSourceDestroyed) {
+        const state = this.getDatabaseFileState(file);
+        if (state.kind !== "ready") return null;
+        confirmed = state.frontmatter;
+      }
+      const id = (confirmed.database as Record<string, unknown> | undefined)?.id;
+      return id == null ? this.pendingDatabaseIds.get(file) : safeString(id);
+    };
+    const id = currentId();
+    if (id === null || (expectedId && id !== expectedId)) return () => false;
+    const initial = confirmed;
+    return () => this.vault.getAbstractFileByPath(path) === file && currentId() === id
+      && (this.definitionRevisions.get(file) === revision
+        || (allowBodyChange && !!initial && !!confirmed && sameDefinition(initial, confirmed)));
   }
 
   /** Scan all markdown files for view definitions (files with db_view: true in frontmatter) */
@@ -619,58 +831,60 @@ export class DataSource {
     const typeFilterTargets: TFile[] = [];
 
     for (const f of allFiles) {
-      const cache = this.metadataCache.getFileCache(f);
-      if (seedRecordCache) {
-        this.recordCache?.set(f.path, {
-          file: f,
-          // 同 toRawRecord：克隆以隔离 Obsidian 的共享 frontmatter 对象。
-          frontmatter: cache?.frontmatter ? cloneFrontmatter(cache.frontmatter) : {},
-        });
-      }
+      if (seedRecordCache) this.recordCache?.set(f.path, this.toRawRecord(f));
+      const state = this.getDatabaseFileState(f);
+      if (state.kind !== "ready") continue;
       const override = this.getViewDefOverride(f.path);
       if (override) {
         results.push({ file: f, config: override });
         continue;
       }
-      // 权威来源统一：非种子路径优先读 recordCache（提交快照/磁盘对账结果），
-      // metadataCache 只作回退——磁盘恢复后配置不再被旧 metadata 覆盖。
-      const fm = this.recordCache?.get(f.path)?.frontmatter ?? cache?.frontmatter;
-      if (!fm || fm["db_view"] !== true) continue;
-
-      const config = this.parseDatabaseConfig(fm);
-      if (config) {
-        results.push({ file: f, config });
-        // Migration: detect legacy top-level "name" field that duplicates database.name
-        if (Object.prototype.hasOwnProperty.call(fm, "name")) {
-          cleanupTargets.push(f);
+      const fm = state.frontmatter;
+      const config = this.buildDatabaseConfig(cloneFrontmatter(fm));
+      if (!config) {
+        this.definitionStates.set(f, { kind: "blocked", reason: "config" });
+        continue;
+      }
+      results.push({ file: f, config });
+      // Migration: detect legacy top-level "name" field that duplicates database.name
+      if (this.hasRedundantName(fm)) {
+        cleanupTargets.push(f);
+      }
+      // Migration: backfill a stable database.id when the frontmatter lacks one.
+      // parseDatabaseConfig falls back to a fresh temporary id on every scan, which
+      // would break dbId-based embed references until the id is persisted to disk.
+      const databaseObj = fm["database"] as Record<string, unknown> | undefined;
+      if (databaseObj?.id == null) {
+        const pendingId = this.pendingDatabaseIds.get(f);
+        if (pendingId) config.id = pendingId;
+        else {
+          this.pendingDatabaseIds.set(f, config.id);
+          // A flat legacy file gets a session ID without an automatic format migration.
+          if (databaseObj) idBackfillTargets.push({ file: f, id: config.id });
         }
-        // Migration: backfill a stable database.id when the frontmatter lacks one.
-        // parseDatabaseConfig falls back to a fresh temporary id on every scan, which
-        // would break dbId-based embed references until the id is persisted to disk.
-        const databaseObj = fm["database"] as Record<string, unknown> | undefined;
-        if (databaseObj && typeof databaseObj === "object" && databaseObj["id"] == null) {
-          idBackfillTargets.push({ file: f, id: config.id });
-        }
-        // Migration: absorb a legacy `typeFilter` (a special-case filter on the
-        // `type` frontmatter field, superseded by general source rules) into the
-        // source-rule tree. Done in-memory here so the first scan after upgrade is
-        // already correct (avoids a brief window where the filter is lost before the
-        // disk write lands); the disk write is persisted asynchronously below.
-        if (databaseObj && typeof databaseObj === "object") {
-          let typeFilterMigrated = absorbTypeFilterIntoRules(config, databaseObj["typeFilter"]);
-          const rawViews = Array.isArray(databaseObj["views"]) ? databaseObj["views"] as Record<string, unknown>[] : [];
-          rawViews.forEach((rawView, index) => {
-            const viewConfig = config.views[index];
-            if (viewConfig && absorbTypeFilterIntoRules(viewConfig, rawView["typeFilter"])) {
-              typeFilterMigrated = true;
-            }
-          });
-          if (typeFilterMigrated) typeFilterTargets.push(f);
-        }
+      }
+      // Migration: absorb a legacy `typeFilter` (a special-case filter on the
+      // `type` frontmatter field, superseded by general source rules) into the
+      // source-rule tree. Done in-memory here so the first scan after upgrade is
+      // already correct (avoids a brief window where the filter is lost before the
+      // disk write lands); the disk write is persisted asynchronously below.
+      if (databaseObj && typeof databaseObj === "object") {
+        let typeFilterMigrated = absorbTypeFilterIntoRules(config, databaseObj["typeFilter"]);
+        const rawViews = Array.isArray(databaseObj["views"]) ? databaseObj["views"] as Record<string, unknown>[] : [];
+        rawViews.forEach((rawView, index) => {
+          const viewConfig = config.views[index];
+          if (viewConfig && absorbTypeFilterIntoRules(viewConfig, rawView["typeFilter"])) {
+            typeFilterMigrated = true;
+          }
+        });
+        if (typeFilterMigrated) typeFilterTargets.push(f);
       }
     }
 
     const duplicateIdTargets = this.assignUniqueDatabaseIds(results);
+    // Keep the chosen ID visible until it has been written. Other migrations on that
+    // file must not discard the temporary override before deduplication runs.
+    if (duplicateIdTargets.length) void this.migrateDeduplicateDatabaseIds(duplicateIdTargets);
 
     // Asynchronously remove redundant top-level "name" from legacy database files
     if (cleanupTargets.length > 0) {
@@ -680,12 +894,6 @@ export class DataSource {
     // Asynchronously persist a stable id into db_view files missing database.id
     if (idBackfillTargets.length > 0) {
       void this.migrateBackfillDatabaseId(idBackfillTargets);
-    }
-
-    // Asynchronously replace duplicated database.id values. This most commonly
-    // happens when users duplicate a db_view Markdown file outside the plugin.
-    if (duplicateIdTargets.length > 0) {
-      void this.migrateDeduplicateDatabaseIds(duplicateIdTargets);
     }
 
     // Asynchronously absorb legacy typeFilter into source rules and remove it from disk
@@ -720,15 +928,63 @@ export class DataSource {
     return targets;
   }
 
+  private hasRedundantName(fm: Record<string, unknown>): boolean {
+    const db = fm.database as Record<string, unknown> | undefined;
+    return typeof db?.name === "string" && !!db.name && fm.name === db.name;
+  }
+
+  /** All definition writers validate inside the host lock and publish the exact committed snapshot.
+   * File identity, payload and callback validity are checked before mutating any fields. */
+  private writeDefinition(
+    file: TFile, apply: (fm: Record<string, unknown>) => void,
+    context?: DataWriteContext, config?: DatabaseConfig, mutation?: ViewConfigMutation, compensating = false
+  ): Promise<void> {
+    const path = file.path;
+    const valid = this.definitionWriteGuard(path);
+    const check = () => {
+      context?.assertWritable?.();
+      assertWriteValid(() => this.vault.getAbstractFileByPath(path) === file && (compensating || valid()));
+    };
+    return this.enqueueWrite(path, async () => {
+      let after: Record<string, unknown> | undefined;
+      try {
+        await this.app.fileManager.processFrontMatter(file, raw => {
+          check();
+          const fm = raw as Record<string, unknown>;
+          assertWriteValid(() => fm.db_view === true && !!this.parseDatabaseConfig(fm));
+          apply(fm);
+          assertWriteValid(() => usableDatabaseShape(fm));
+          after = cloneFrontmatter(fm);
+          this.pendingDefinitionWrites.set(file, after);
+        });
+      } finally {
+        this.pendingDefinitionWrites.delete(file);
+      }
+      // A post-commit observer must never cause the caller to compensate a successful write.
+      if (!after) return;
+      if (!valid()) {
+        this.reconcileScheduler.schedule(path);
+        return;
+      }
+      try {
+        this.publishCommittedSnapshot(path, after);
+        if (config) this.rememberViewDefConfig(path, config, after.database);
+        else this.viewDefOverrides.delete(path);
+        if (config && mutation) this.notifyViewConfigChanged({ ...mutation, database: config });
+      } catch (error) {
+        console.error("Note Database: definition cache needs reconciliation after commit", error);
+        this.reconcileScheduler.schedule(path);
+      }
+    }, { sourceInstanceId: context?.sourceInstanceId, assertWritable: check });
+  }
+
   /** Remove the redundant top-level "name" frontmatter field from legacy database files.
    *  The authoritative name is stored inside the "database" object. */
   private async migrateRemoveTopLevelName(files: TFile[]): Promise<void> {
     for (const file of files) {
       try {
-        this.markOwnedPath(file.path);
-        await this.app.fileManager.processFrontMatter(file, (fm) => {
-          const frontmatter = fm as Record<string, unknown>;
-          if (frontmatter["db_view"] === true && Object.prototype.hasOwnProperty.call(frontmatter, "name")) {
+        await this.writeDefinition(file, frontmatter => {
+          if (this.hasRedundantName(frontmatter)) {
             delete frontmatter["name"];
           }
         });
@@ -746,9 +1002,8 @@ export class DataSource {
   private async migrateBackfillDatabaseId(targets: { file: TFile; id: string }[]): Promise<void> {
     for (const target of targets) {
       try {
-        this.markOwnedPath(target.file.path);
-        await this.app.fileManager.processFrontMatter(target.file, (fm) => {
-          const frontmatter = fm as Record<string, unknown>;
+        if (this.pendingDatabaseIds.get(target.file) !== target.id) continue;
+        await this.writeDefinition(target.file, frontmatter => {
           const database = frontmatter["database"];
           if (frontmatter["db_view"] === true && database && typeof database === "object" && (database as Record<string, unknown>)["id"] == null) {
             (database as Record<string, unknown>)["id"] = target.id;
@@ -757,6 +1012,8 @@ export class DataSource {
       } catch (err) {
         // Non-critical migration; log and continue
         console.warn("Note Database: failed to backfill database id in", target.file.path, err);
+      } finally {
+        if (this.pendingDatabaseIds.get(target.file) === target.id) this.pendingDatabaseIds.delete(target.file);
       }
     }
   }
@@ -766,17 +1023,15 @@ export class DataSource {
    *  frontmatter id, which breaks dbId-based embedded references unless the copy
    *  receives a fresh id. */
   private async migrateDeduplicateDatabaseIds(targets: DatabaseIdDedupTarget[]): Promise<void> {
-    for (const target of targets) {
+    await Promise.all(targets.map(async target => {
       try {
-        this.markOwnedPath(target.file.path);
-        await this.app.fileManager.processFrontMatter(target.file, (fm) => {
-          const frontmatter = fm as Record<string, unknown>;
+        await this.writeDefinition(target.file, frontmatter => {
           const database = frontmatter["database"];
           if (
             frontmatter["db_view"] === true &&
             database &&
             typeof database === "object" &&
-            (database as Record<string, unknown>)["id"] === target.oldId
+            safeString((database as Record<string, unknown>)["id"]) === target.oldId
           ) {
             (database as Record<string, unknown>)["id"] = target.newId;
           }
@@ -785,6 +1040,15 @@ export class DataSource {
         this.viewDefOverrides.delete(target.file.path);
         console.warn("Note Database: failed to deduplicate database id in", target.file.path, err);
       }
+    }));
+  }
+
+  private migrateLegacyRules(fm: Record<string, unknown>): void {
+    const db = fm.database as Record<string, unknown> | undefined;
+    if (!db || !completeSourceRules(fm)) return;
+    absorbTypeFilterIntoRules(db, db.typeFilter);
+    if (Array.isArray(db.views)) {
+      for (const view of db.views as Record<string, unknown>[]) absorbTypeFilterIntoRules(view, view.typeFilter);
     }
   }
 
@@ -798,18 +1062,7 @@ export class DataSource {
   private async migrateTypeFilterToSourceRules(files: TFile[]): Promise<void> {
     for (const file of files) {
       try {
-        this.markOwnedPath(file.path);
-        await this.app.fileManager.processFrontMatter(file, (fm) => {
-          const frontmatter = fm as Record<string, unknown>;
-          const database = frontmatter["database"];
-          if (frontmatter["db_view"] !== true || !database || typeof database !== "object") return;
-          const db = database as Record<string, unknown>;
-          absorbTypeFilterIntoRules(db, db["typeFilter"]);
-          const views = Array.isArray(db["views"]) ? db["views"] as Record<string, unknown>[] : [];
-          for (const view of views) {
-            absorbTypeFilterIntoRules(view, view["typeFilter"]);
-          }
-        });
+        await this.writeDefinition(file, fm => this.migrateLegacyRules(fm));
       } catch (err) {
         // Non-critical migration; log and continue
         console.warn("Note Database: failed to migrate typeFilter in", file.path, err);
@@ -819,18 +1072,22 @@ export class DataSource {
 
   /** Parse DatabaseConfig from a view definition file's frontmatter */
   parseDatabaseConfig(fm: Record<string, unknown>): DatabaseConfig | null {
+    return usableDatabaseShape(fm) ? this.buildDatabaseConfig(fm) : null;
+  }
+
+  private buildDatabaseConfig(fm: Record<string, unknown>): DatabaseConfig | null {
     try {
       const database = fm["database"] && typeof fm["database"] === "object"
         ? fm["database"] as Record<string, unknown>
         : {};
-      const source = { ...fm, ...database };
+      const source = databaseFields(fm);
       const sharedSchema = {
         columns: Array.isArray(source["columns"]) ? source["columns"] as ColumnDef[] : [],
         computedFields: Array.isArray(source["computedFields"]) ? source["computedFields"] as RecordSchema["computedFields"] : [],
       } satisfies RecordSchema;
 
       // Parse views: new format has database.views array, old format has flat view props
-      const viewsArray = database["views"];
+      const viewsArray = source["views"];
       let views: ViewConfig[];
 
       if (Array.isArray(viewsArray) && viewsArray.length > 0) {
@@ -1040,12 +1297,9 @@ export class DataSource {
 
   private async readFrontmatterFromDisk(file: TFile): Promise<Record<string, unknown>> {
     const content = await this.vault.read(file);
-    const match = content.match(/^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-    if (!match) return {};
-    const parsed: unknown = parseYaml(match[1]);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {};
+    const parsed = parseDiskFrontmatter(content, parseYaml);
+    if (!parsed.ok) throw parsed.error;
+    return parsed.frontmatter;
   }
 
   private parseConditionalFormats(value: unknown): ConditionalFormatRule[] | undefined {
@@ -1171,6 +1425,7 @@ export class DataSource {
       filterLogic: v["filterLogic"] === "or" ? "or" : "and",
       filters: copyPersistedFilters(v["filters"]),
       resultLimit: this.parseResultLimit(v["resultLimit"]),
+      pageSize: this.parsePageSize(v["pageSize"]),
       summaryRules: this.parseSummaryRules(v["summaryRules"]),
       conditionalFormats: this.parseConditionalFormats(v["conditionalFormats"]),
       chartType: this.parseChartType(v["chartType"]),
@@ -1248,22 +1503,78 @@ export class DataSource {
     };
   }
 
+  /** Keep a view's edit baseline independent of later cache refreshes. */
+  definitionSnapshot(file: TFile): NoteRecord | undefined {
+    const state = this.getDatabaseFileState(file);
+    return state.kind === "ready" ? { file, frontmatter: cloneFrontmatter(state.frontmatter) } : undefined;
+  }
+
+  private matchesViewBase(
+    expected: Record<string, unknown>, current: Record<string, unknown>, id: string, legacy: string[],
+  ): boolean {
+    // Only compare fields a full save replaces. Body edits and other note
+    // properties can coexist. Allow the plugin's exact queued migrations.
+    const name = this.hasRedundantName(expected) && current.name === undefined ? undefined : expected.name;
+    if (!configsSemanticEqual(name, current.name)
+        || legacy.some(key => !configsSemanticEqual(expected[key], current[key]))) return false;
+    if (configsSemanticEqual(expected.database, current.database)) return true;
+    if (!expected.database || !current.database) return false;
+    const migrated = cloneFrontmatter(expected);
+    const db = migrated.database as Record<string, unknown>;
+    if (db.id == null && (current.database as Record<string, unknown>).id === id) db.id = id;
+    this.migrateLegacyRules(migrated);
+    return configsSemanticEqual(db, current.database);
+  }
+
   /** Write database config changes back to a view definition file.
    *  Serialized per-file to prevent conflicts with concurrent frontmatter writes. */
-  async updateViewDefFile(file: TFile, dbConfig: DatabaseConfig, mutation?: ViewConfigMutation): Promise<void> {
-    return this.enqueueWrite(file.path, async () => {
-      this.rememberViewDefConfig(file.path, dbConfig);
-      try {
-        const payload = this.toDatabasePayload(dbConfig);
-        await this.app.fileManager.processFrontMatter(file, (fm) => {
-          applyViewDefDatabasePatch(fm as Record<string, unknown>, payload, this.legacyViewKeys());
-        });
-      } catch (err) {
-        this.viewDefOverrides.delete(file.path);
-        throw err;
+  async updateViewDefFile(
+    file: TFile, dbConfig: DatabaseConfig, mutation?: ViewConfigMutation,
+    options: { reversible?: boolean; base?: NoteRecord } = {},
+  ): Promise<(() => Promise<void>) | undefined> {
+    const path = file.path;
+    const { base, reversible } = options;
+    let before: Record<string, unknown> | undefined;
+    const snapshot = this.cloneDatabaseConfig(dbConfig);
+    const payload = this.toDatabasePayload(snapshot);
+    const legacy = this.legacyViewKeys();
+    await this.writeDefinition(file, fm => {
+      const id = (fm.database as Record<string, unknown> | undefined)?.id;
+      assertWriteValid(() => id == null || safeString(id) === snapshot.id);
+      if (base && (base.file !== file || !this.matchesViewBase(base.frontmatter, fm, snapshot.id, legacy))) {
+        this.reconcileScheduler.schedule(path);
+        throw new Error(t("button.configurationChanged"));
       }
-      if (mutation) this.notifyViewConfigChanged({ ...mutation, database: dbConfig });
-    }, { sourceInstanceId: mutation?.sourceInstanceId });
+      if (reversible) before = cloneFrontmatter(fm);
+      applyViewDefDatabasePatch(fm, reversible ? cloneFrontmatter(payload) : payload, legacy);
+    }, { sourceInstanceId: mutation?.sourceInstanceId }, snapshot, mutation && { ...mutation });
+
+    if (base) base.frontmatter = { db_view: true, database: cloneFrontmatter(payload) };
+    // Return a rollback only after commit. Compare the exact fields this patch
+    // touched, so a body-only change is safe and a concurrent edit wins.
+    const original = before;
+    if (!original) return;
+    return async () => {
+      assertWriteValid(() => file.path === path);
+      await this.writeDefinition(file, fm => {
+        const removed = ["name", ...legacy];
+        assertWriteValid(() => configsSemanticEqual(fm.database, payload) && removed.every(key => !(key in fm)));
+        for (const key of ["database", ...removed]) {
+          if (Object.prototype.hasOwnProperty.call(original, key)) fm[key] = original[key];
+          else delete fm[key];
+        }
+      }, undefined, undefined, undefined, true);
+      if (base) base.frontmatter = original;
+      this.reconcileScheduler.schedule(path);
+    };
+  }
+
+  private transactionFile(path: string, transaction?: TransactionFiles): TFile {
+    const file = this.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || file.extension !== "md") throw new Error(`Note not found: ${path}`);
+    if (transaction?.compensating) assertWriteValid(() => transaction.files.get(path) === file);
+    else transaction?.files.set(path, file);
+    return file;
   }
 
   /**
@@ -1276,8 +1587,10 @@ export class DataSource {
     path: string,
     expect: Record<string, FrontmatterKeySnapshot>,
     writes: Record<string, FrontmatterWrite>,
-    assertWritable?: () => void
+    assertWritable?: () => void,
+    transaction?: TransactionFiles
   ): Promise<void> {
+    const file = this.transactionFile(path, transaction);
     // 克隆排队参数，避免等待队列期间调用方修改 plan 对象
     const expectSnapshot: Record<string, FrontmatterKeySnapshot> = {};
     for (const [k, s] of Object.entries(expect)) {
@@ -1288,21 +1601,20 @@ export class DataSource {
       writesSnapshot[k] = op.kind === "delete" ? { kind: "delete" } : { kind: "set", value: cloneFrontmatterValue(op.value) };
     }
     return this.enqueueWrite(path, async () => {
-      // 排队期间文件可能被删除/重命名，进入队列后重新解析 TFile
-      const file = this.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile) || file.extension !== "md") {
-        throw new Error(`patchFrontmatter: note not found: ${path}`);
-      }
+      assertWriteValid(() => this.vault.getAbstractFileByPath(path) === file);
       // 写回调内捕获完成后的独立快照：持久化成功后发布为 recordCache 基础值。
       let after: Record<string, unknown> | null = null;
       await this.app.fileManager.processFrontMatter(file, (fm) => {
         const frontmatter = fm as Record<string, unknown>;
         assertWritable?.();
+        assertWriteValid(() => this.vault.getAbstractFileByPath(path) === file);
+        this.assertRecordTarget(file, frontmatter);
         const verify = verifyFrontmatterExpect(frontmatter, expectSnapshot);
         if (!verify.ok) {
           throw new Error(`frontmatter conflict: ${path}: ${verify.key} (${verify.reason})`);
         }
         applyFrontmatterWrites(frontmatter, writesSnapshot);
+        assertWriteValid(() => !hasDefinitionMarker(frontmatter));
         after = cloneFrontmatter(frontmatter);
       });
       // 写入已成功：post-commit hook 失败不得让 writer reject（否则违反 resolve=已落盘/reject=未写入 契约）。
@@ -1331,48 +1643,19 @@ export class DataSource {
     casNext: unknown,
     typedNext?: DatabaseConfig,
     mutation?: ViewConfigMutation,
-    assertWritable?: () => void
+    assertWritable?: () => void,
+    transaction?: TransactionFiles
   ): Promise<void> {
     // 克隆 raw payload，避免等待队列期间调用方修改
+    const file = this.transactionFile(path, transaction);
     const expectPayload = cloneFrontmatterValue(casExpect);
     const nextPayload = cloneFrontmatterValue(casNext);
-    const typedNextSnapshot = typedNext ? this.cloneDatabaseConfig(typedNext) : undefined;
-    const mutationSnapshot = mutation ? { ...mutation } : undefined;
-    return this.enqueueWrite(path, async () => {
-      const file = this.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile) || file.extension !== "md") {
-        throw new Error(`patchViewDefConfig: view-def not found: ${path}`);
-      }
-      await this.app.fileManager.processFrontMatter(file, (fm) => {
-        const f = fm as Record<string, unknown>;
-        assertWritable?.();
-        if (!configsDeepEqual(f["database"], expectPayload)) {
-          throw new Error(`config conflict: ${path}`);
-        }
-        // 事务 config patch 只改 database：不夹带 db_view/name/legacy 格式迁移，
-        // 否则 commit 删了顶层 name/legacy、compensate 只恢复 database → name/legacy 永久丢失。
-        f["database"] = nextPayload;
-      });
-      // 写入已成功：post-commit hook 失败不得让 writer reject（同 patchFrontmatter）。
-      // 推进写入版本：使在途的磁盘对账读取作废，保护更新中的配置 overlay。
-      this.pathWriteVersions.set(path, (this.pathWriteVersions.get(path) || 0) + 1);
-      if (typedNextSnapshot) {
-        try {
-          // reconcile 必须等待本次实际写入的 raw casNext，而不是从 typed config
-          // 再序列化；补偿旧格式 payload 时二者可能不同。
-          this.rememberViewDefConfig(path, typedNextSnapshot, nextPayload);
-        } catch (hookErr) {
-          console.error("Note Database: view-def override hook failed (already persisted)", hookErr);
-        }
-      }
-      if (typedNextSnapshot && mutationSnapshot) {
-        try {
-          this.notifyViewConfigChanged({ ...mutationSnapshot, database: typedNextSnapshot });
-        } catch (hookErr) {
-          console.error("Note Database: view-def peer notify hook failed (already persisted)", hookErr);
-        }
-      }
-    }, { sourceInstanceId: mutationSnapshot?.sourceInstanceId, assertWritable });
+    const snapshot = typedNext && this.cloneDatabaseConfig(typedNext);
+    return this.writeDefinition(file, fm => {
+      if (!configsDeepEqual(fm.database, expectPayload)) throw new Error(`config conflict: ${path}`);
+      // CAS only changes database. Retain legacy top-level fields for exact rollback.
+      fm.database = nextPayload;
+    }, { sourceInstanceId: mutation?.sourceInstanceId, assertWritable }, snapshot, mutation && { ...mutation }, transaction?.compensating);
   }
 
   async createViewDefFile(folderPath: string, filename: string, dbConfig: DatabaseConfig): Promise<TFile> {
@@ -1492,6 +1775,7 @@ export class DataSource {
       // opt into the new semantics explicitly; legacy migrations need no special path.
       filters: copyPersistedFilters(view.filters) || [],
       resultLimit: view.resultLimit,
+      pageSize: view.pageSize,
       summaryRules: view.summaryRules || [],
       conditionalFormats: view.conditionalFormats || [],
       chartType: view.chartType || "bar",
@@ -1683,6 +1967,11 @@ export class DataSource {
       "timelineCustomUnitWidth",
       "viewStates",
     ];
+  }
+
+  private parsePageSize(value: unknown): number | undefined {
+    const size = typeof value === "string" ? Number(value) : value;
+    return typeof size === "number" && Number.isSafeInteger(size) && size > 0 ? size : undefined;
   }
 
   private parseResultLimit(value: unknown): number | undefined {
@@ -1961,6 +2250,8 @@ export class DataSource {
   }
 
   private toRawRecord(file: TFile): NoteRecord {
+    const verified = this.definitionStates.get(file);
+    if (verified?.kind === "ready") return { file, frontmatter: cloneFrontmatter(verified.frontmatter) };
     const cache = this.metadataCache.getFileCache(file);
     return {
       file,
@@ -1992,6 +2283,12 @@ export class DataSource {
     // rename 场景传入旧路径记录（内容未变，即权威值）立即迁移，消除首帧清空；
     // 未就绪一律安排 modifyRecheck 磁盘重读兜底（权威事件先到会取消）。
     const cache = this.metadataCache.getFileCache(file);
+    const verified = this.definitionStates.get(file);
+    if (verified?.kind === "ready") {
+      this.recordCache.set(file.path, this.toRawRecord(file));
+      return;
+    }
+    if (verified && verified.kind !== "ordinary") return;
     const resolution = resolveRenamedRecordCache(cache?.frontmatter, previousFrontmatter);
     this.recordCache.set(file.path, { file, frontmatter: cloneFrontmatter(resolution.frontmatter ?? {}) });
     if (resolution.needsRecheck) this.scheduleModifyRecheck(file);
@@ -2037,12 +2334,19 @@ export class DataSource {
       if (file instanceof TFile && file.extension === "md") valid.push(path);
     }
     // 手动刷新是新的磁盘证据：清除失败门控，被兜底暂停的路径重新对账。
-    for (const path of paths) this.reconcileFailedPaths.delete(path);
+    for (const path of valid) this.reconcileFailedPaths.delete(path);
     // 缓存为空（手动刷新先 invalidate）时先从 metadata 全量种子：磁盘快照发布到
     // 非空缓存才会被保存；种子保证"读取成功=恢复成功"，且其他记录不缺失、
     // 候选路径的磁盘真值随后覆盖对应条目。
     if (!this.recordCache) this.getCachedRecords();
-    return runBoundedReconcilePool(valid, (path) => this.runDiskReconcile(path), opts);
+    return runBoundedReconcilePool(valid, async path => {
+      const ok = await this.runDiskReconcile(path);
+      const file = this.vault.getAbstractFileByPath(path);
+      if (!ok && file instanceof TFile && this.definitionStates.get(file)?.kind === "checking") {
+        this.reconcileScheduler.retryAfterFailure(path);
+      }
+      return ok;
+    }, opts);
   }
 
   /**
@@ -2050,10 +2354,8 @@ export class DataSource {
    * 无效的静默放弃），false=应按退避重试（stale 或异常）。解析失败 throw 由
    * 调度器记录并计入退避——保留原缓存，绝不当作空 frontmatter。
    */
-  private async runDiskReconcile(path: string): Promise<boolean> {
-    // publishSnapshot 只写非空缓存：后台触发（overlay 过期/modify）时缓存可能尚未
-    // 种子。先确保存在，否则磁盘读取结果会被整体丢弃。
-    if (!this.recordCache) this.getCachedRecords();
+  private async runDiskReconcile(path: string, probe = false): Promise<boolean> {
+    if (!probe && !this.recordCache) this.getCachedRecords();
     // 非 Markdown（附件等）不读全文；调度侧已过滤，这里是执行侧的第二道闸。
     const file = this.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile) || file.extension !== "md") return true;
@@ -2062,17 +2364,52 @@ export class DataSource {
     // 永久；同路径重建用 TFile 实例 + 路径代数双重识别。
     const scopeEpoch = this.reconcileEpoch;
     const scopeGeneration = this.pathGenerations.get(path) || 0;
-    const scopeFile: TFile = file;
-    const deps = this.diskReconcileDeps(scopeFile, scopeEpoch, scopeGeneration);
-    let outcome: DiskReconcileOutcome | undefined;
-    // 与同路径插件写入串行（PathTaskQueue），读取不标记 ownership。
+
+    // Validation happens after the identity, write-version and mtime checks in runDiskReconcileTask.
+    // Retain the last good record on failure, but immediately revoke the definition's write access.
+    let stale = false;
     await this.enqueueReadTask(path, async () => {
-      outcome = await runDiskReconcileTask(deps, path);
+      // A typed override contains only database fields. Compare complete confirmed headers.
+      const previous = this.definitionStates.get(file) ?? this.getDatabaseFileState(file);
+      const known = previous.kind !== "ordinary";
+      const deps = this.diskReconcileDeps(file, scopeEpoch, scopeGeneration, probe, previous);
+      const stamp = this.fileStamp(file);
+      try {
+        const outcome = await runDiskReconcileTask(deps, path);
+        stale = outcome.outcome === "stale";
+        if (stale && known) this.suspendDefinition(file, { kind: "blocked", reason: "read" });
+      } catch (error) {
+        if (!deps.isScopeValid?.() || !deps.isFileValid(path)) return;
+        if (known && stamp === this.fileStamp(file) && this.definitionStates.get(file)?.kind !== "checking") {
+          this.suspendDefinition(file, { kind: "blocked", reason: "read" });
+        }
+        if (this.definitionStates.get(file)?.kind === "checking") {
+          // Cache the stamp that actually failed, never a newer version seen on exhaustion.
+          this.verifiedStamps.set(file, stamp);
+          stale = true;
+        }
+        else if (!probe) throw error;
+      }
     });
-    return outcome?.outcome !== "stale";
+    return !stale;
   }
 
-  private diskReconcileDeps(scopeFile: TFile, scopeEpoch: number, scopeGeneration: number): DiskReconcileTaskDeps {
+  private suspendDefinition(file: TFile, problem: Extract<DefinitionState, { reason: string }>): void {
+    if (this.definitionStates.get(file)?.kind !== "checking") {
+      this.invalidateDefinition(file);
+      this.queuePendingChange({ kind: "changed", path: file.path, origin: "external", definitionChanged: true });
+    }
+    this.definitionStates.set(file, { ...problem, kind: "checking" });
+  }
+
+  private diskReconcileDeps(
+    scopeFile: TFile, scopeEpoch: number, scopeGeneration: number, probe: boolean, previous: DefinitionState
+  ): DiskReconcileTaskDeps {
+    const known = previous.kind !== "ordinary";
+    let definition = known;
+    let changed = false;
+    // Cold opens of ordinary notes must not clear overlays, seed the record cache or signal computed sync.
+    const publish = () => !probe || definition;
     return {
       // 三重校验：未卸载（永久标志）+ epoch 未推进 + 路径代数未推进（删除/重建/改名）。
       isScopeValid: () =>
@@ -2080,7 +2417,21 @@ export class DataSource {
         this.reconcileEpoch === scopeEpoch &&
         (this.pathGenerations.get(scopeFile.path) || 0) === scopeGeneration,
       readFile: (p) => this.vault.adapter.read(p),
-      parse: (content) => parseDiskFrontmatter(content, parseYaml),
+      parse: content => {
+        const parsed = parseDiskFrontmatter(content, parseYaml);
+        let next = inspectDefinition(parsed, content, known);
+        if (next.kind === "ready" && !this.buildDatabaseConfig(next.frontmatter)) {
+          next = { kind: "blocked", reason: "config" };
+        }
+        if (next.kind === "blocked") {
+          this.suspendDefinition(scopeFile, next);
+          return { ok: false, error: new Error(next.reason) };
+        }
+        definition = known || next.kind === "ready";
+        changed = previous.kind !== next.kind || (previous.kind === "ready" && next.kind === "ready"
+          && !sameDefinition(previous.frontmatter, next.frontmatter));
+        return parsed;
+      },
       clone: (frontmatter) => cloneFrontmatter(frontmatter),
       // 文件身份 = TFile 实例同一性：删除后同路径重建（即使 mtime/size 巧合相同）
       // 会产生新实例，读取基于旧实例的发布权限随之失效。mtime+size 保留作辅助检查。
@@ -2089,21 +2440,29 @@ export class DataSource {
       // 读取期间落地的外部写入同样使本次读取作废（同 stale 处理）。
       getFileStamp: (p) => {
         const file = this.vault.getAbstractFileByPath(p);
-        return file instanceof TFile ? `${file.stat?.mtime ?? 0}:${file.stat?.size ?? 0}` : undefined;
+        return file instanceof TFile ? this.fileStamp(file) : undefined;
       },
       getWriteVersion: (p) => this.pathWriteVersions.get(p) || 0,
-      getFrontmatterOverlay: (p) => this.frontmatterOverrides.get(p)?.values ?? null,
-      getViewDefRawPayload: (p) => this.viewDefOverrides.get(p)?.rawPayload,
+      getFrontmatterOverlay: (p) => publish() ? this.frontmatterOverrides.get(p)?.values ?? null : null,
+      getViewDefRawPayload: (p) => publish() ? this.viewDefOverrides.get(p)?.rawPayload : undefined,
       publishSnapshot: (p, frontmatter) => {
-        if (!this.recordCache) return;
-        const file = this.vault.getAbstractFileByPath(p);
-        if (file instanceof TFile) this.recordCache.set(p, { file, frontmatter });
+        if (definition || probe) {
+          this.verifiedStamps.set(scopeFile, this.fileStamp(scopeFile));
+          if (previous.kind === "ready" && changed) {
+            this.definitionRevisions.set(scopeFile, (this.definitionRevisions.get(scopeFile) ?? 0) + 1);
+          }
+          this.definitionStates.set(scopeFile, frontmatter.db_view === true ? { kind: "ready", frontmatter } : { kind: "ordinary" });
+        }
+        if (publish()) this.recordCache?.set(p, { file: scopeFile, frontmatter });
       },
       clearFrontmatterOverlay: (p) => this.frontmatterOverrides.delete(p),
       clearViewDefOverlay: (p) => this.viewDefOverrides.delete(p),
       notifyRecovered: (p) => {
         // 恢复路径不消费为真实 Obsidian 事件保留的 ownership credits：保守按外部处理。
-        this.queuePendingChange({ kind: "changed", path: p, origin: "external" });
+        if (publish() && (!probe || changed)) {
+          this.queuePendingChange({ kind: "changed", path: p, origin: "external", definitionChanged: definition,
+            discoveryOnly: probe && !known });
+        }
       },
     };
   }
@@ -2120,10 +2479,13 @@ export class DataSource {
    */
   private publishCommittedSnapshot(path: string, after: Record<string, unknown>): void {
     this.pathWriteVersions.set(path, (this.pathWriteVersions.get(path) || 0) + 1);
-    if (!this.recordCache) return;
     const file = this.vault.getAbstractFileByPath(path);
     if (file instanceof TFile) {
-      this.recordCache.set(path, { file, frontmatter: cloneFrontmatter(after) });
+      if (after.db_view === true) {
+        this.verifiedStamps.set(file, this.fileStamp(file));
+        this.definitionStates.set(file, classifyDefinition(after));
+      }
+      this.recordCache?.set(path, { file, frontmatter: cloneFrontmatter(after) });
     }
   }
 
@@ -2405,7 +2767,7 @@ export class DataSource {
     path: string,
     oldPath: string | undefined,
     signal: DataChangeSignal
-  ): void {
+  ): DataChangeOrigin {
     // Consume both sides of a rename. Short-circuiting here would leave the old
     // path's vault credit alive and could hide an external file recreated at
     // that path a moment later.
@@ -2428,6 +2790,7 @@ export class DataSource {
       origin,
       sourceInstanceId,
     });
+    return origin;
   }
 
   private queuePendingChange(change: DataChange): void {
@@ -2455,6 +2818,8 @@ export class DataSource {
       oldPath,
       origin: mergedOrigin,
       sourceInstanceId: mergedSourceInstanceId,
+      definitionChanged: change.definitionChanged || existing?.definitionChanged,
+      discoveryOnly: change.discoveryOnly && (!existing || existing.discoveryOnly),
     });
     if (this.notifyTimer !== null) window.clearTimeout(this.notifyTimer);
     this.notifyTimer = window.setTimeout(() => {

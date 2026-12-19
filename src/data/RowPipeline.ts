@@ -1,5 +1,5 @@
 import { App, TFile } from "obsidian";
-import { evaluateComputedFields } from "./ComputedEvaluator";
+import { createComputedEvaluator } from "./ComputedEvaluator";
 import { NoteRecord } from "./DataSource";
 import { QueryEngine } from "./QueryEngine";
 import { ColumnDef, RowData, ViewConfig } from "./types";
@@ -26,6 +26,7 @@ export class RowPipeline {
     app?: App,
     derivedValues?: ReadonlyMap<string, Record<string, unknown>>,
   ): RowData[] {
+    if (!records.length) return [];
     let rows = this.buildRows(records, config, app, derivedValues);
     const queryColumns = getTypedQueryColumns(config);
 
@@ -119,6 +120,7 @@ export class RowPipeline {
     const thisFrontmatter = thisFile instanceof TFile
       ? app?.metadataCache.getFileCache(thisFile)?.frontmatter
       : undefined;
+    const evaluate = createComputedEvaluator(config.schema.computedFields, config.schema.columns);
     return records.map((record) => {
       const derived = derivedValues?.get(record.file.path) || {};
       return {
@@ -127,7 +129,7 @@ export class RowPipeline {
         frontmatter: record.frontmatter,
         cache: app?.metadataCache.getFileCache(record.file) ?? null,
         computed: {
-          ...evaluateComputedFields(config.schema.computedFields, config.schema.columns, record.frontmatter, {
+          ...evaluate(record.frontmatter, {
             app,
             file: record.file,
             thisFile: thisFile instanceof TFile ? thisFile : undefined,

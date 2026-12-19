@@ -4,7 +4,6 @@ import { RowPipeline } from "../data/RowPipeline";
 import { ViewStateStore } from "../views/ViewStateStore";
 vi.mock("obsidian", () => ({ TFile: class {}, TFolder: class {}, normalizePath: (path: string) => path }));
 vi.mock("../data/FileFieldObsidian", () => ({ getRowFileFieldValue: () => undefined }));
-vi.mock("../data/ComputedEvaluator", () => ({ evaluateComputedFields: () => ({}) }));
 it("keeps an existing saved active-mode text-equality filter stable after upgrading", () => {
   const filters = [{ field: "code", op: "eq", value: "01" }];
   const ds = new DataSource({} as any);

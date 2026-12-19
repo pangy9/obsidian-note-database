@@ -12,7 +12,10 @@ const fit = oneOf("cover", "contain");
 
 export const CREATION_DEFAULT_VIEW_TYPES = ["table", "board", "gallery", "list", "calendar", "timeline", "chart"] as const;
 
+// Zero is an explicit "all rows" preference. Omission inherits the shared
+// value. Only positive batch sizes are written to actual view definitions.
 const shared = {
+  pageSize: { base: 100, valid: (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0, views: CREATION_DEFAULT_VIEW_TYPES },
   showEmptyFields: { base: false, valid: bool, views: ["board", "gallery", "list", "calendar", "timeline"] },
   showRecordIcon: { base: false, valid: bool, views: ["table", "board", "gallery", "list", "calendar", "timeline"] },
   yearDisplayMode: { base: "always", valid: oneOf("always", "smart", "never"), views: ["table", "board", "gallery", "list", "calendar", "timeline", "chart"] },
@@ -85,6 +88,7 @@ export function normalizeNewViewDefaults(value: unknown): NewViewDefaults {
   const views: NewViewDefaults["views"] = {};
   for (const type of CREATION_DEFAULT_VIEW_TYPES) {
     const values = readValues(rawViews[type], getDefaultKeys(type).filter((key): key is ViewDefaultKey => key !== "quickFormEnabled"));
+    if (type === "chart" && values.pageSize === 0) delete values.pageSize;
     if (Object.keys(values).length) views[type] = values;
   }
   // Migrate the former pair of toggles if preferences from a development build already exist.
@@ -96,6 +100,8 @@ export function normalizeNewViewDefaults(value: unknown): NewViewDefaults {
 }
 
 function getPreference(defaults: NewViewDefaults, group: CreationDefaultGroup, key: ViewDefaultKey): ViewConfig[ViewDefaultKey] {
+  // Chart drilldown has its own batch size, independent of the shared limit.
+  if (key === "pageSize" && group === "chart") return defaults.views.chart?.pageSize;
   const common = isSharedDefault(key) ? defaults.shared[key] : undefined;
   return group === "shared" || group === "database" ? common : defaults.views[group]?.[key] ?? common;
 }
@@ -107,6 +113,7 @@ export function getDisplayedDefault(defaults: NewViewDefaults, group: CreationDe
 
 export function getEditorDefaultValue(view: ViewConfig, database: DatabaseConfig, key: CreationDefaultKey): unknown {
   if (key === "quickFormEnabled") return database.quickFormEnabled ?? false;
+  if (key === "pageSize" && view.viewType !== "chart") return view.pageSize ?? 0;
   return view[key] ?? fields[key].base;
 }
 
@@ -116,6 +123,7 @@ export function hasViewDefaultOverride(defaults: NewViewDefaults, group: Creatio
 
 export function updateCreationDefault(defaults: NewViewDefaults, group: CreationDefaultGroup, key: CreationDefaultKey, value: unknown): void {
   if (!getDefaultKeys(group).includes(key)) return;
+  if (group === "chart" && key === "pageSize" && value === 0) return;
   if (key === "quickFormEnabled") {
     if (typeof value === "boolean") defaults.database.quickFormEnabled = value;
     return;
@@ -138,6 +146,11 @@ export function applyNewViewDefaults(view: ViewConfig, defaults: NewViewDefaults
   if (type === "form") return;
   for (const key of getDefaultKeys(type)) {
     if (key === "quickFormEnabled" || view[key] !== undefined) continue;
+    if (key === "pageSize") {
+      const size = getDisplayedDefault(defaults, type, key);
+      if (typeof size === "number" && size > 0) view.pageSize = size;
+      continue;
+    }
     const value = getPreference(defaults, type, key);
     if (value === undefined) continue;
     Object.assign(view, { [key]: value });

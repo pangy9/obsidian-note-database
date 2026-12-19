@@ -15,6 +15,7 @@ export const SETTING_FOLD_GROUPS = [
     { id: "recordIcon", label: "recordIcon.show", recommended: true },
     { id: "conditionalFormatting", label: "conditionalFormat.title", recommended: true },
     { id: "viewStatusPresets", label: "viewConfig.statusPreset", recommended: true },
+    { id: "pageSize", label: "pagination.size" },
     { id: "defaultColumnWidth", label: "viewConfig.defaultColumnWidth", recommended: true },
     { id: "yearDisplay", label: "viewConfig.yearDisplayMode", recommended: true },
     { id: "titleField", label: "viewConfig.titleField" },

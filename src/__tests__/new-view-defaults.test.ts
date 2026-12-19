@@ -11,6 +11,45 @@ const view = (viewType: DatabaseViewType): ViewConfig => ({
 });
 
 describe("creation defaults", () => {
+  it("sets an initial batch only on creation and keeps chart drilldown independent", () => {
+    const draft = normalizeNewViewDefaults(undefined);
+    const initial = view("table");
+    applyNewViewDefaults(initial, draft);
+    updateCreationDefault(draft, "shared", "pageSize", 200);
+    for (const type of CREATION_DEFAULT_VIEW_TYPES) {
+      const next = view(type);
+      applyNewViewDefaults(next, draft);
+      expect(next.pageSize).toBe(type === "chart" ? 100 : 200);
+    }
+    expect(initial.pageSize).toBe(100);
+    updateCreationDefault(draft, "chart", "pageSize", 31);
+    expect(getDisplayedDefault(draft, "chart", "pageSize")).toBe(31);
+    const template = { ...view("list"), pageSize: 12 };
+    applyNewViewDefaults(template, draft);
+    expect(template.pageSize).toBe(12);
+    const form = view("form");
+    applyNewViewDefaults(form, draft);
+    expect(form.pageSize).toBeUndefined();
+  });
+
+  it("distinguishes all rows from inheritance without writing zero to a view", () => {
+    const draft = normalizeNewViewDefaults({ shared: { pageSize: 75 }, views: {
+      gallery: { pageSize: 1.5 }, chart: { pageSize: 0 }, calendar: { pageSize: -1 },
+    } });
+    expect(draft.views).toEqual({});
+    updateCreationDefault(draft, "table", "pageSize", 0);
+    const defaults = normalizeNewViewDefaults(JSON.parse(JSON.stringify(draft)));
+    expect(hasViewDefaultOverride(defaults, "table", "pageSize")).toBe(true);
+    const table = view("table");
+    applyNewViewDefaults(table, defaults);
+    expect(table.pageSize).toBeUndefined();
+    updateCreationDefault(defaults, "table", "pageSize", undefined);
+    expect(getDisplayedDefault(defaults, "table", "pageSize")).toBe(75);
+    updateCreationDefault(defaults, "shared", "pageSize", 0);
+    expect(getDisplayedDefault(defaults, "table", "pageSize")).toBe(0);
+    expect(getDisplayedDefault(defaults, "chart", "pageSize")).toBe(100);
+  });
+
   it("migrates previous toggles but leaves a fresh profile on factory defaults", () => {
     expect(normalizeNewViewDefaults(undefined)).toEqual({ database: {}, shared: {}, views: {} });
     expect(normalizeNewViewDefaults({ showEmptyFields: true, timelineContinuous: false }))

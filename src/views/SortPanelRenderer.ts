@@ -173,6 +173,25 @@ export class SortPanelRenderer {
       },
     });
 
+    createDropdownField({
+      parent: row,
+      label: t("panel.emptyPosition"),
+      options: [
+        { value: "auto", text: t("panel.emptyAuto") },
+        { value: "first", text: t("panel.emptyFirst") },
+        { value: "last", text: t("panel.emptyLast") },
+      ],
+      value: rule.emptyPosition === "first" || rule.emptyPosition === "last" ? rule.emptyPosition : "auto",
+      className: "db-panel-dropdown db-sort-empty-dropdown",
+      hideLabel: true,
+      onChange: (value) => {
+        if (value === "first" || value === "last") rule.emptyPosition = value;
+        else delete rule.emptyPosition;
+        actions.save();
+        actions.refresh();
+      },
+    });
+
     if (!compact) {
       row.createEl("button", { cls: "db-panel-button", text: "×" }).onclick = () => {
         removeSortRuleAt(state, index);

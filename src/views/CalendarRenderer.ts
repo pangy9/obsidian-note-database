@@ -1,3 +1,4 @@
+import type { ViewPagination } from "./ViewPagination";
 import { Menu, setIcon } from "obsidian";
 import {
 	buildCalendarMonthWeekLayouts,
@@ -42,6 +43,7 @@ const TIME_SNAP_MINUTES = CALENDAR_TIME_SNAP_MINUTES;
 const TIMED_EVENT_TIME_VISIBILITY_HEIGHT = 42;
 
 export interface CalendarRendererActions {
+	page?: ViewPagination;
 	openRow(row: RowData): void;
 	openRecordDetail?(anchorEl: HTMLElement, row: RowData): void;
 	showRowMenu?(event: MouseEvent, row: RowData): void;
@@ -129,6 +131,21 @@ export class CalendarRenderer {
 		return this.currentVisibleRange;
 	}
 
+	private pageDays(days: CalendarDayModel[], timeGrid?: ViewConfig): void {
+		const page = this.actions.page;
+		if (!page?.enabled) return;
+		const visible = timeGrid && getCalendarVisibleHourRange(timeGrid);
+		for (const day of days) {
+			// Events outside the day/week grid must not consume a visible slot.
+			const events = timeGrid && visible ? day.events.filter(event => {
+				const timing = getCalendarEventTiming(event, timeGrid);
+				return !timing.isTimed || (timing.startMinutes != null && timing.endMinutes != null
+					&& timing.endMinutes > visible.startMinutes && timing.startMinutes < visible.endMinutes);
+			}) : day.events;
+			day.events = page.take(events);
+		}
+	}
+
 	private renderMonth(container: HTMLElement, config: ViewConfig, rows: RowData[]): void {
 		const startField = config.calendarStartDateField || getDefaultEventDateField(config);
 		if (!startField) {
@@ -145,6 +162,7 @@ export class CalendarRenderer {
 			{ weekStartsOn },
 		);
 		this.currentVisibleRange = this.getDaysVisibleRange(model.days);
+		this.pageDays(model.days);
 		const hasEvents = model.days.some((day) => day.events.length > 0);
 		if (!hasEvents && !config.calendarMonth) {
 			this.renderEmpty(container, "calendar.noEvents");
@@ -453,6 +471,7 @@ export class CalendarRenderer {
 
 		const wrap = container.createDiv({ cls: "db-calendar db-calendar-week" });
 		this.calendarRoot = wrap;
+		this.pageDays(weekDays, config);
 		this.applyTimeGridSizingVars(wrap, config, weekDays.length);
 		this.renderWeekHeader(wrap, config, weekDays);
 		// Sticky wrapper keeps the day-name row + all-day strip pinned while the
@@ -481,6 +500,7 @@ export class CalendarRenderer {
 		this.currentVisibleRange = { startDateKey: day.dateKey, endDateKey: day.dateKey };
 		const wrap = container.createDiv({ cls: "db-calendar db-calendar-week db-calendar-day-view" });
 		this.calendarRoot = wrap;
+		this.pageDays([day], config);
 		this.applyTimeGridSizingVars(wrap, config, 1);
 		this.renderDayHeader(wrap, config, day.dateKey);
 		const sticky = wrap.createDiv({ cls: "db-calendar-week-sticky" });

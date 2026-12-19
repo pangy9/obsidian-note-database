@@ -1,3 +1,4 @@
+import { renderPageSizeSetting } from "./PageSizeSetting";
 import { getTypedQueryColumns } from "../data/QueryColumns";
 import { defaultSetting, markDefaultSetting } from "./DefaultSettingControl";
 import { createSettingsFoldSection, readSettingsFoldOpen, type SettingsFoldSection } from "./MoreDisplayOptions";
@@ -306,6 +307,7 @@ export class ViewConfigPanelRenderer {
         onManagePresets: () => actions.onManageViewStatusPresets?.(),
       });
     }
+    renderPageSizeSetting(viewFold.target("pageSize"), config, actions);
     const isCalendarTimelineView = config.viewType === "calendar" || config.viewType === "timeline";
     if (config.viewType !== "chart" && !isCalendarTimelineView) {
       this.renderDefaultColumnWidth(viewFold.target("defaultColumnWidth"), config, actions);

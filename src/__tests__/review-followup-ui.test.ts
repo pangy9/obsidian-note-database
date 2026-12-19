@@ -139,7 +139,8 @@ describe("command palette labels", () => {
     const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
     const names = main.slice(main.indexOf("private readonly commandNameKeys"), main.indexOf("  async onload("));
     const commands = Array.from(main.matchAll(/this\.addCommand\(\{\s*id: "([^"]+)",\s*name: t\("([^"]+)"\)/g));
-    expect(commands).toHaveLength(9);
+    expect(commands).toHaveLength(10);
+    expect(commands.map(([, id]) => id)).toContain("retry-database-file");
     expect(main).toContain('command.name = `${this.manifest.name}: ${t(key)}`');
     const original = getLocale();
     try {

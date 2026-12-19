@@ -4019,17 +4019,12 @@ body.is-mobile .note-database-container .db-more-display-options > summary { min
 }
 
 .db-chart-drilldown-modal .db-chart-drilldown-path,
-.db-chart-drilldown-modal .db-chart-drilldown-cell-value,
-.db-chart-drilldown-modal .db-chart-drilldown-more {
+.db-chart-drilldown-modal .db-chart-drilldown-cell-value {
   overflow: hidden;
   color: var(--text-muted);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.db-chart-drilldown-modal .db-chart-drilldown-more {
-  padding: 8px 10px;
 }
 
 .db-chart-drilldown-modal .db-chart-drilldown-actions {
@@ -4045,6 +4040,64 @@ body.is-mobile .note-database-container .db-more-display-options > summary { min
  *  5. 表格基础样式
  *  min-width:100% 允许列宽拖拽超出容器宽度，产生水平滚动
  * ============================================================================ */
+
+.note-database-container > .db-view-page,
+.db-chart-drilldown-table-wrap > .db-view-page {
+  position: sticky;
+  left: 0;
+}
+
+:is(.note-database-container, .db-chart-drilldown-modal) .db-view-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 12px;
+  flex-shrink: 0;
+}
+
+:is(.note-database-container, .db-chart-drilldown-modal) button.db-page-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--db-radius-sm);
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--font-ui-small);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.db-page-more::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-inline: 5px solid transparent;
+  border-top: 8px solid currentColor;
+}
+
+:is(.note-database-container, .db-chart-drilldown-modal) button.db-page-more:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+
+.db-page-more .db-page-count {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.15;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.note-database-container :is(.db-group-count, .db-board-count, .db-board-subgroup-count, .db-list-group-count, .db-gallery-group-count, .db-timeline-group-count) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 
 .note-database-container .db-table-wrap {
   min-width: 100%;
@@ -9305,6 +9358,42 @@ body.is-phone .note-database-container .db-record-detail-panel {
   width: 64px;
 }
 
+.note-database-container .db-page-size-setting .db-view-config-section-title {
+  border-top: 1px solid var(--background-modifier-border);
+  margin-top: 12px;
+  padding-top: 10px;
+}
+
+.note-database-container .db-page-size-setting .db-view-config-row {
+  align-items: center;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+}
+
+.note-database-container .db-page-size-setting .db-view-config-field {
+  gap: 6px;
+}
+
+.note-database-container .db-page-size-setting .db-view-config-dropdown {
+  width: min(100%, 160px);
+  min-width: 0;
+}
+
+.note-database-container .db-page-size-input {
+  box-sizing: border-box;
+  width: min(100%, 108px);
+  min-width: 0;
+  height: 30px;
+  text-align: end;
+}
+
+.note-database-container .db-page-size-setting .db-view-config-help {
+  color: var(--text-muted);
+  margin: 0 0 6px;
+  line-height: 1.5;
+}
+
+.db-creation-defaults-body .db-page-size-setting { padding-inline: 8px; }
+
 .note-database-container .db-source-rules-setting {
   grid-template-columns: 1fr;
   gap: 4px;
@@ -9612,8 +9701,16 @@ body.is-phone .note-database-container .db-record-detail-panel {
   font-size: 12px;
 }
 
+.note-database-container .db-sort-rule-row {
+  flex-wrap: wrap;
+}
+
 .note-database-container .db-panel-row .db-sort-direction-dropdown {
   flex: 0 0 92px;
+}
+
+.note-database-container .db-panel-row .db-sort-empty-dropdown {
+  flex: 0 0 116px;
 }
 
 .note-database-container .db-panel-row .db-filter-operator-dropdown {

@@ -74,6 +74,7 @@ class MockElement {
   toggleClass() {}
   addEventListener() {}
   focus() { this.focused = true; }
+  select() {}
   setAttribute(key: string, value: string) { this.attrs[key] = value; }
   setAttr(key: string, value: string) { this.setAttribute(key, value); }
   getAttribute(key: string) { return this.attrs[key]; }
@@ -289,6 +290,34 @@ describe("folding in database and specialized view popovers", () => {
   const config = (viewType: ViewConfig["viewType"], id = "demo"): ViewConfig => ({
     id, name: "Demo", sourceFolder: "", viewType, schema: { columns: [], computedFields: [] },
   });
+  it.each(["table", "list", "board", "gallery", "calendar", "timeline", "chart"] as const)(
+    "sets and clears the batch size in the %s view", (type) => {
+      const view = config(type);
+      const host = new MockElement("div");
+      const onChange = vi.fn();
+      new ViewConfigPanelRenderer().render(html(host), true, view, { app: {} as App, onChange });
+      const label = t(type === "chart" ? "pagination.details" : "pagination.size");
+      const field = host.all(el => el.tag === "input" && el.attrs["aria-label"] === label)[0];
+      const dropdown = host.all(el => el.tag === "button" && el.attrs["aria-label"] === label)[0];
+      expect(dropdown.value).toBe(type === "chart" ? "100" : "0");
+      expect(host.querySelector(".db-page-size-setting")?.dataset.creationDefault).toBe("pageSize");
+      dropdown.pick?.("200");
+      expect(view.pageSize).toBe(200);
+      dropdown.pick?.("custom");
+      expect(field.focused).toBe(true);
+      field.value = "37";
+      field.onchange?.();
+      expect(view.pageSize).toBe(37);
+      field.value = "0.5";
+      field.onchange?.();
+      expect(view.pageSize).toBe(37);
+      expect(field.value).toBe("37");
+      dropdown.pick?.(type === "chart" ? "100" : "0");
+      expect(view.pageSize).toBe(type === "chart" ? 100 : undefined);
+      expect(onChange).toHaveBeenCalledTimes(3);
+    }
+  );
+
   it("keeps plain layout when off and never renders an empty disclosure", () => {
     const panel = new MockElement("div");
     const hidden = createSettingsFoldSection(html(panel), selectedSettingFolds(defaults(false)), "database");

@@ -1,7 +1,7 @@
 import { FORMULA_BUILTIN_CONSTANTS, scanFormulaSegments } from "./FormulaTokenizer";
 import { FORMULA_FILE_FIELDS } from "./FormulaFields";
 import { ColumnDef, ComputedFieldDef } from "./types";
-import { safeEval, createSafeBuiltin } from "./SafeEval";
+import { safeEval, prepareScalarExpression, createSafeBuiltin, readsClockOrRandom, type FormulaRuntime } from "./SafeEval";
 import { safeString } from "./SafeString";
 import { hasDateTimeValue } from "./DateTimeFormat";
 import type { MomentConstructor, MomentLike } from "./MomentTypes";
@@ -78,7 +78,7 @@ function parseMoment(value: string): MomentLike | null {
 export class ComputedFieldEngine {
   private defs: ComputedFieldDef[];
 
-  constructor(defs: ComputedFieldDef[], private columns: ColumnDef[] = []) {
+  constructor(defs: ComputedFieldDef[], private columns: ColumnDef[] = [], private runtime?: FormulaRuntime) {
     this.defs = defs;
   }
 
@@ -132,6 +132,55 @@ export class ComputedFieldEngine {
     return this.evaluateExpressionDetailed(expression, context);
   }
 
+  /** Only shared within one immutable schema snapshot. Never retain row values. */
+  prepareBatch() {
+    if (!this.defs.length) return;
+    const functions = this.createContext({});
+    const builtins = this.createScope("", functions);
+    const isBuiltin = (name: string) => Object.prototype.hasOwnProperty.call(functions, name)
+      && typeof functions[name] === "function";
+    const isField = (name: string) => !(name in builtins) && !ComputedFieldEngine.RESERVED.has(name);
+    type Prepared = (inputs: Record<string, unknown>, computed: Record<string, unknown>) =>
+      ComputedFieldEvaluationResult | undefined;
+    const plans = new Map<string, Prepared>();
+    let readOnly = true;
+    for (const def of this.defs) {
+      if (def.expressionSyntax === "base") {
+        // A link returned by Bases can read mutable dates later via asFile().
+        readOnly = false;
+        continue;
+      }
+      try {
+        const expression = this.normalizeFormula(def.expression);
+        const plan = expression && !this.validateFormulaSecurity(expression)
+          ? prepareScalarExpression(expression, isField, isBuiltin) : undefined;
+        if (!plan) {
+          readOnly = false;
+          continue;
+        }
+        // Clock and random functions need the row runtime, but cannot mutate inputs.
+        if (plan.needsRuntime) continue;
+        plans.set(def.expression, (inputs, computed) => {
+          // A note property can shadow a global such as Math or Number.
+          for (const key of plan.globals) if (key in inputs || key in computed) return;
+          const scope = Object.create(builtins) as Record<string, unknown>;
+          scope.field = (name: string) => this.getFieldValue(scope, inputs, computed, name);
+          for (const key of plan.names) {
+            // Match Object.entries in createContext, including undefined input fallback.
+            let value = Object.prototype.propertyIsEnumerable.call(inputs, key) ? inputs[key] : undefined;
+            if (value === undefined && Object.prototype.propertyIsEnumerable.call(computed, key)) value = computed[key];
+            scope[key] = this.coerceValue(value);
+          }
+          return this.evaluateWithRetry(() => plan.run(scope));
+        });
+      } catch {
+        // Preserve the normal parser's localized errors and write-back guard.
+        readOnly = false;
+      }
+    }
+    return Object.assign(plans, { readOnly });
+  }
+
   private createContext(
     frontmatter: Record<string, unknown>,
     computed: Record<string, unknown> = {}
@@ -144,11 +193,11 @@ export class ComputedFieldEngine {
           .map(([k, v]) => [k, this.coerceValue(v)])
       ),
       // Built-in functions (higher priority)
-      today: moment().format("YYYY-MM-DD"),
+      today: moment(this.runtime?.now).format("YYYY-MM-DD"),
       pi: Math.PI,
       e: Math.E,
       field: (name: string) => this.getFieldValue(context, frontmatter, computed, name),
-      now: () => moment().format("YYYY-MM-DD HH:mm:ss"),
+      now: () => moment(this.runtime?.now).format("YYYY-MM-DD HH:mm:ss"),
       round: (n: number, d: number) => Math.round(n * Math.pow(10, d)) / Math.pow(10, d),
       floor: Math.floor,
       ceil: Math.ceil,
@@ -160,8 +209,8 @@ export class ComputedFieldEngine {
         const nums = args.map(Number).filter(n => !isNaN(n));
         return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
       },
-      rand: () => Math.random(),
-      randBetween: (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min,
+      rand: this.runtime?.random ?? Math.random,
+      randBetween: (min: number, max: number) => Math.floor((this.runtime?.random ?? Math.random)() * (max - min + 1)) + min,
       mod: (a: number, b: number) => ((a % b) + b) % b,
       pow: (a: number, b: number) => Math.pow(a, b),
       sign: (n: number) => n > 0 ? 1 : n < 0 ? -1 : 0,
@@ -177,7 +226,7 @@ export class ComputedFieldEngine {
         if (d == null) return null;
         const md = parseMoment(d);
         if (!md) return null;
-        return Math.round(md.diff(moment(), "days", true));
+        return Math.round(md.diff(moment(this.runtime?.now), "days", true));
       },
       addMonths: (d: string, n: number) => {
         if (d == null) return "";
@@ -432,6 +481,19 @@ export class ComputedFieldEngine {
            !ComputedFieldEngine.RESERVED.has(name);
   }
 
+  private createScope(expr: string, context: Record<string, unknown>): Record<string, unknown> {
+    // Build scope from context with common globals, wrapped to prevent
+    // sandbox escape via reflection APIs (getOwnPropertyDescriptor, etc.).
+    return {
+      Math: createSafeBuiltin(Math, /\bMath\b/.test(expr) ? this.runtime : undefined), Number: createSafeBuiltin(Number),
+      String: createSafeBuiltin(String), Boolean: createSafeBuiltin(Boolean),
+      Array: createSafeBuiltin(Array), Object: createSafeBuiltin(Object),
+      JSON: createSafeBuiltin(JSON), Date: createSafeBuiltin(Date, /\bDate\b/.test(expr) ? this.runtime : undefined),
+      isNaN, isFinite, parseFloat, parseInt,
+      ...context,
+    };
+  }
+
   private evaluateExpressionDetailed(
     expr: string,
     context: Record<string, unknown>
@@ -443,29 +505,19 @@ export class ComputedFieldEngine {
     const securityError = this.validateFormulaSecurity(normalizedExpr);
     if (securityError) return { value: null, error: securityError };
 
-    // Build scope from context with common globals, wrapped to prevent
-    // sandbox escape via reflection APIs (getOwnPropertyDescriptor, etc.).
-    const scope: Record<string, unknown> = {
-      Math: createSafeBuiltin(Math), Number: createSafeBuiltin(Number),
-      String: createSafeBuiltin(String), Boolean: createSafeBuiltin(Boolean),
-      Array: createSafeBuiltin(Array), Object: createSafeBuiltin(Object),
-      JSON: createSafeBuiltin(JSON), Date: createSafeBuiltin(Date),
-      isNaN, isFinite, parseFloat, parseInt,
-      ...context,
-    };
+    const scope = this.createScope(expr, context);
+    return this.evaluateWithRetry(allowStatements => safeEval(normalizedExpr, scope, { allowStatements }));
+  }
 
-    let expressionError: unknown;
+  // Preserve the single statement retry even if a value has stateful coercion.
+  private evaluateWithRetry(run: (allowStatements: boolean) => unknown): ComputedFieldEvaluationResult {
     try {
-      const result = safeEval(normalizedExpr, scope);
-      return { value: result };
+      return { value: run(false) };
     } catch (err) {
-      expressionError = err;
-      // Try as statement (for expressions like `if(...) return val;`)
       try {
-        const result = safeEval(normalizedExpr, scope, { allowStatements: true });
-        return { value: result };
+        return { value: run(true) };
       } catch (statementErr) {
-        return { value: null, error: this.formatEvaluationError(statementErr || expressionError) };
+        return { value: null, error: this.formatEvaluationError(statementErr || err) };
       }
     }
   }
@@ -576,6 +628,15 @@ export class ComputedFieldEngine {
       if (col.label) fields.add(col.label);
     }
     return fields;
+  }
+
+  readsClockOrRandom(expression: string): boolean {
+    try {
+      return readsClockOrRandom(this.normalizeFormula(expression));
+    } catch {
+      // Let the regular evaluation path handle invalid expressions.
+      return true;
+    }
   }
 
   private normalizeFormula(expr: string): string {

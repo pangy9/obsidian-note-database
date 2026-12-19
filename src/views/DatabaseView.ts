@@ -1,3 +1,5 @@
+import { ViewPagination } from "./ViewPagination";
+import { assertWriteValid, WriteInvalidatedError } from "../data/WriteValidity";
 import { revealCalendarTimelineSearchResult } from "./CalendarTimelineSearchReveal";
 import { withDatabaseSourceScope } from "../data/SourceRules";
 import { holdReminderReads } from "../data/ReminderReadBarrier";
@@ -123,6 +125,7 @@ import { FormCreateInput, FormPlan, planFormFields, validateCreatedFrontmatter }
 import { AddDatabaseModal } from "./modals/AddDatabaseModal";
 import { applyNewViewDefaults } from "../data/NewViewDefaults";
 import { createDatabaseFromModalResult } from "./modals/AddDatabaseFlow";
+import { rollupWriteGuard } from "../data/DatabaseComputedSyncService";
 import { normalizeComputedSyncMode } from "../data/ComputedSync";
 import { applyFrontmatterChangeToRows as applyChangeToRenderedRows } from "../data/RenderedRowUpdate";
 import { parseRelationValues } from "../data/RelationLinks";
@@ -311,6 +314,19 @@ interface CellHistoryEntry {
 }
 
 
+interface RenameStage {
+  file: TFile;
+  sourcePath: string;
+  targetPath: string;
+  tempPath: string;
+  movedTo?: string;
+}
+
+interface RenameBatch {
+  files: TFile[];
+  rollback: () => Promise<void>;
+}
+
 interface ConfigHistoryEntry {
   type: "config";
   label: string;
@@ -322,11 +338,13 @@ interface ConfigHistoryEntry {
   cellChanges?: CellEditChange[];
   createdFiles?: CreatedFileSnapshot[];
   fileRenames?: FileRenameChange[];
+  renamedFiles?: TFile[];
   reminderCompletionRename?: ReminderCompletionRename;
 }
 
 interface CreatedFileSnapshot {
   path: string;
+  file?: TFile;
   content?: string;
 }
 
@@ -345,7 +363,11 @@ interface PendingCellCut {
 interface WorkflowHistoryEntry { type: "workflow"; label: string; steps: ReversibleDataStep[] }
 type HistoryEntry = WorkflowHistoryEntry | ButtonHistoryEntry | CellHistoryEntry | ConfigHistoryEntry | CreatedHistoryEntry | RenameHistoryEntry;
 
+type ScopedHistoryEntry = HistoryEntry & { sourceFile: TFile; databaseId: string };
+
 interface ViewEntry {
+  sourceFile?: TFile;
+  base?: NoteRecord;
   config: DatabaseConfig;
   sourcePath: string;
 }
@@ -357,6 +379,7 @@ interface ConfigSaveMetadata {
 }
 
 interface PendingConfigSave extends ConfigSaveMetadata {
+  valid: () => boolean;
   entry: ViewEntry;
   mutation?: ViewConfigMutation;
 }
@@ -367,7 +390,7 @@ export class DatabaseView extends FileView {
   allowNoFile = true;
   file: TFile | null = null;
   navigation = false;
-  private dataSource: DataSource;
+  protected dataSource: DataSource;
   private propertyService: PropertyService;
   private formRenderer = new FormRenderer();
   private cellRenderer: CellRenderer;
@@ -387,6 +410,7 @@ export class DatabaseView extends FileView {
   private boardRenderer: BoardRenderer;
   private galleryRenderer: GalleryRenderer;
   private listRenderer: ListRenderer;
+  private readonly page = new ViewPagination();
   private chartRenderer = new ChartRenderer();
   private chartToolbarRenderer = new ChartToolbarRenderer();
   private mobileColumnWidthPanelCleanup?: () => void;
@@ -396,6 +420,7 @@ export class DatabaseView extends FileView {
     this.refresh();
   });
   private calendarTimelineRenderer = new CalendarTimelineRenderer({
+    page: this.page,
     app: this.app,
     openRow: (row) => this.dataSource.openNote(row.file),
     openRecordDetail: (anchorEl, row) => this.openRecordDetailPanel(anchorEl, row),
@@ -428,6 +453,7 @@ export class DatabaseView extends FileView {
     applyConditionalFormat: (element, row, config) => applyConditionalFormat(element, row, config, this.getActiveDb()),
   });
   private calendarRenderer = new CalendarRenderer({
+    page: this.page,
     openRow: (row) => this.dataSource.openNote(row.file),
     openRecordDetail: (anchorEl, row) => this.openRecordDetailPanel(anchorEl, row),
     showRowMenu: (event, row) => this.rowMenu.show(event, row),
@@ -460,6 +486,7 @@ export class DatabaseView extends FileView {
   private databaseFileOrder: string[] = [];
   private statusPresets: StatusPresetDef[] = [];
   private defaultStatusPresetId?: string;
+  private suspendedView?: { path: string; viewId: string };
   private currentDbIndex = 0;
   private currentViewIndex = 0;
   private rows: RowData[] = [];
@@ -479,12 +506,13 @@ export class DatabaseView extends FileView {
   private pendingCellCut: PendingCellCut | null = null;
   private bulkEditingColumnKey?: string;
   private closeBulkEditPopover?: () => void;
-  private historyStack: HistoryEntry[] = [];
-  private redoStack: HistoryEntry[] = [];
-  private configSnapshots = new Map<string, DatabaseConfig>();
+  private historyStack: ScopedHistoryEntry[] = [];
+  private redoStack: ScopedHistoryEntry[] = [];
+  private configSnapshots = new WeakMap<TFile | DatabaseConfig, DatabaseConfig>();
   private pendingConfigCellChanges: CellEditChange[] | null = null;
   private optionTransactionQueue = Promise.resolve();
-  private applyingHistory = false;
+  private applyingHistory?: () => boolean;
+  private savingConfigs?: Map<string, Promise<unknown>>;
   private buttonHistoryDamaged = false;
   private pendingUndoLabel: string | null = null;
   private undoActionEl?: HTMLElement;
@@ -546,7 +574,8 @@ export class DatabaseView extends FileView {
     databaseFolder: string,
     statusPresets: StatusPresetDef[],
     defaultStatusPresetId: string | undefined,
-    onConfigChanged?: () => void | Promise<void>
+    onConfigChanged?: () => void | Promise<void>,
+    protected boundDatabasePath?: string,
   ) {
     super(leaf);
     this.dataSource = dataSource;
@@ -571,7 +600,7 @@ export class DatabaseView extends FileView {
       false,
       (row, col, transaction) => this.commitCellOptionTransaction(row, col, transaction),
       (row, col, value) => this.saveCellValueWithHistory(row, col, value),
-      (row) => this.getFileTitleInfo(row),
+      getFileTitleDisplay,
       () => this.getConfig()?.schema.computedFields || [],
       this.app,
       (row, col, intent) => this.restoreTableCellFocus(row, col, intent),
@@ -626,7 +655,8 @@ export class DatabaseView extends FileView {
       renameColumnKeyReferences: async rename => { await getNoteDatabasePlugin(this.app)?.renameReminderField?.(rename); },
       applyRenameTransactionSuccess: (plan, stateAfter, history, label) => {
         this.applyRenamePlanToMemory(plan, stateAfter);
-        this.pushHistory({ type: "rename", label, payload: history });
+        this.pushHistory({ type: "rename", label, payload: history },
+          this.viewEntries.find(item => item.sourcePath === plan.primaryConfig.path));
       },
       getDefaultStatusOptions: () => this.getDefaultStatusOptions(),
       getDefaultStatusPresetId: () => this.getDefaultStatusPresetId(),
@@ -665,6 +695,7 @@ export class DatabaseView extends FileView {
       refresh: () => this.refresh(),
     });
     this.tableRenderer = new TableRenderer(this.app, {
+      page: this.page,
       getVisibleColumns: (config, rows) => getVisibleColumns(config, rows, this.vs(), this.pendingShowColumns),
       isRowSelected: (row) => this.selectedRows.has(row.file.path),
       toggleRowSelected: (row, selected, event) => this.toggleRowSelected(row, selected, event),
@@ -693,6 +724,7 @@ export class DatabaseView extends FileView {
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
     });
     this.boardRenderer = new BoardRenderer(this.app, {
+      page: this.page,
       getRelationScopePaths: (col) => this.getRelationScopePaths(col),
       openRow: (row) => this.dataSource.openNote(row.file),
       openNoteFromCard: (row, anchor) => this.openNoteFromDatabaseCard(row, anchor),
@@ -726,6 +758,7 @@ export class DatabaseView extends FileView {
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
     });
     this.galleryRenderer = new GalleryRenderer(this.app, {
+      page: this.page,
       getRelationScopePaths: (col) => this.getRelationScopePaths(col),
       openRow: (row) => this.dataSource.openNote(row.file),
       createEntry: (defaults, position) => this.guardedCreateEntry(defaults, position),
@@ -755,6 +788,7 @@ export class DatabaseView extends FileView {
       get hideCreateEntry() { return shouldHideResultCreateEntryButtons(); },
     });
     this.listRenderer = new ListRenderer(this.app, {
+      page: this.page,
       getRelationScopePaths: (col) => this.getRelationScopePaths(col),
       openRow: (row) => this.dataSource.openNote(row.file),
       createEntry: (defaults, position) => this.guardedCreateEntry(defaults, position),
@@ -863,9 +897,13 @@ export class DatabaseView extends FileView {
       setTimer: (callback, delay) => this.getRefreshWindow().setTimeout(callback, delay),
       clearTimer: (timer) => this.getRefreshWindow().clearTimeout(timer),
     });
+    this.register(this.dataSource.registerViewWriteScope(
+      this.instanceId, () => this.getCurrentEntry()?.sourcePath, () => this.getCurrentEntry()?.config.id
+    ));
     this.register(this.dataSource.onDataChanged((batch) => this.handleDataChangeBatch(batch)));
     this.register(this.dataSource.onViewConfigChanged((mutation) => this.handlePeerViewConfigChanged(mutation)));
-    this.rebuildViewEntries();
+    if (this.boundDatabasePath === undefined) this.rebuildViewEntries();
+    else this.currentDbIndex = -1;
   }
 
   private shouldHideResultCreateEntryButtons(): boolean {
@@ -900,18 +938,18 @@ export class DatabaseView extends FileView {
   }
 
   private hasActiveDatabase(): boolean {
-    return Boolean(this.viewEntries[this.currentDbIndex]?.config?.views?.length);
+    return Boolean(this.getCurrentEntry()?.config?.views?.length);
   }
 
   /** Get the active database config */
   private getActiveDb(): DatabaseConfig {
-    return this.viewEntries[this.currentDbIndex]?.config;
+    return this.getCurrentEntry()?.config as DatabaseConfig;
   }
 
   /** Get the active view config within the current database */
   private getActiveView(): ViewConfig {
     const db = this.getActiveDb();
-    return db.views[this.currentViewIndex] || db.views[0];
+    return db?.views[this.currentViewIndex] || db?.views[0];
   }
 
   /** Get the combined config for backward compatibility with sub-components */
@@ -921,7 +959,9 @@ export class DatabaseView extends FileView {
 
   /** Get the current database entry */
   private getCurrentEntry(): ViewEntry | undefined {
-    return this.viewEntries[this.currentDbIndex];
+    const entry = this.viewEntries[this.currentDbIndex];
+    if (this.boundDatabasePath !== undefined && entry?.sourcePath !== this.boundDatabasePath) return undefined;
+    return entry;
   }
 
   private getCurrentMutationTarget(): ViewConfigMutation | undefined {
@@ -1050,6 +1090,11 @@ export class DatabaseView extends FileView {
     const view = this.getConfig();
     const sourcePath = entry?.sourcePath;
     const viewId = view?.id;
+    // A peer can save while this view is waiting for its debounce timer.
+    // Detach the draft before rebuilding so the peer cannot mutate it in place.
+    const pending = databaseOverride && this.pendingConfigSave?.entry === entry ? this.pendingConfigSave : null;
+    const before = pending && this.configSnapshots.get(this.getConfigHistoryKey(pending.entry));
+    if (pending) this.pendingConfigSave = null;
     this.rebuildViewEntries();
     const nextDbIndex = this.viewEntries.findIndex((candidate) => candidate.sourcePath === sourcePath);
     if (nextDbIndex >= 0) {
@@ -1061,6 +1106,22 @@ export class DatabaseView extends FileView {
       const nextViewIndex = viewId ? nextViews.findIndex((candidate) => candidate.id === viewId) : -1;
       this.currentViewIndex = nextViewIndex >= 0 ? nextViewIndex : Math.min(this.currentViewIndex, nextViews.length - 1);
       if (this.currentViewIndex < 0) this.currentViewIndex = 0;
+    }
+    if (pending) {
+      const fresh = this.viewEntries[nextDbIndex];
+      const draft = pending.entry.config;
+      // Only carry a view-only edit across a database-only change. Never
+      // combine conflicting settings or edits to different schemas.
+      if (before && fresh && fresh.sourceFile === pending.entry.sourceFile && pending.valid()
+          && configsSemanticEqual({ ...draft, views: before.views }, before)
+          && configsSemanticEqual(fresh.config.views, before.views)
+          && configsSemanticEqual(fresh.config.schema, before.schema)) {
+        fresh.config.views = draft.views;
+        linkDatabaseSchema(fresh.config);
+        this.pendingConfigSave = { ...pending, entry: fresh };
+      } else {
+        new Notice(t("button.configurationChanged"));
+      }
     }
     this.viewStateStore.clear();
     this.viewState = undefined;
@@ -1217,15 +1278,20 @@ export class DatabaseView extends FileView {
     const currentSourcePath = currentEntry?.sourcePath;
     const currentViewId = currentEntry?.config.views[this.currentViewIndex]?.id
       || currentEntry?.config.views[0]?.id;
-    const previousByPath = new Map(this.viewEntries.map((entry) => [entry.sourcePath, entry.config]));
+    const previousByFile = new Map(this.viewEntries.map(entry => [entry.sourceFile, entry]));
     const entries: ViewEntry[] = [];
     const defFiles = sortDatabaseFileEntries(this.dataSource.getViewDefFiles(), this.databaseFileOrder);
     for (const df of defFiles) {
-      const previous = previousByPath.get(df.file.path);
+      const pending = this.pendingConfigSave;
+      if (pending?.entry.sourceFile === df.file && pending.valid()) {
+        entries.push(pending.entry);
+        continue;
+      }
+      const previous = previousByFile.get(df.file)?.config;
       // 语义相等 → 沿用旧对象（身份保持）；undefined 键视同缺省见 configsSemanticEqual。
       entries.push({
         config: previous && configsSemanticEqual(previous, df.config) ? previous : df.config,
-        sourcePath: df.file.path,
+        sourcePath: df.file.path, sourceFile: df.file, base: this.dataSource.definitionSnapshot(df.file),
       });
     }
     const structureChanged = !this.hasSameViewEntryStructure(entries);
@@ -1233,8 +1299,18 @@ export class DatabaseView extends FileView {
       const previous = this.viewEntries[index];
       return previous?.sourcePath !== entry.sourcePath || previous.config !== entry.config;
     });
+    if (this.pendingConfigSave && !this.pendingConfigSave.valid()
+        && (!this.pendingConfigSave.entry.sourceFile ||
+          this.dataSource.getDatabaseFileState(this.pendingConfigSave.entry.sourceFile).kind !== "checking")) {
+      if (this.configSaveTimer !== null) window.clearTimeout(this.configSaveTimer);
+      this.configSaveTimer = null;
+      this.pendingConfigSave = null;
+      new Notice(t("button.configurationChanged"));
+    }
     this.viewEntries = entries;
-    if (currentSourcePath && entries.some((entry) => entry.sourcePath === currentSourcePath)) {
+    if (this.boundDatabasePath !== undefined) {
+      this.restoreViewSelection(currentSourcePath, currentViewId);
+    } else if (currentSourcePath && entries.some((entry) => entry.sourcePath === currentSourcePath)) {
       this.restoreViewSelection(currentSourcePath, currentViewId);
     } else if (this.currentDbIndex >= entries.length) {
       this.currentDbIndex = 0;
@@ -1242,7 +1318,8 @@ export class DatabaseView extends FileView {
     } else if (this.viewEntries[this.currentDbIndex]) {
       this.currentViewIndex = Math.min(this.currentViewIndex, this.viewEntries[this.currentDbIndex].config.views.length - 1);
     }
-    this.captureConfigSnapshots();
+    this.captureConfigSnapshots(previousByFile);
+    this.updateUndoAction();
     if (structureChanged) this.clearViewStateCache();
     // 仅在当前库的配置对象真的被替换（外部实际修改）时同步常驻弹层。
     if (configReplaced) this.syncConfigBoundPopovers();
@@ -1287,20 +1364,48 @@ export class DatabaseView extends FileView {
     });
   }
 
-  private captureConfigSnapshots(): void {
+  private captureConfigSnapshots(previous: Map<TFile | undefined, ViewEntry>): void {
     for (const entry of this.viewEntries) {
       const key = this.getConfigHistoryKey(entry);
-      if (!this.configSnapshots.has(key)) {
-        this.configSnapshots.set(key, this.cloneDatabaseConfig(entry.config));
+      const last = this.configSnapshots.get(key);
+      const prior = previous.get(entry.sourceFile);
+      // The typed representation drops unknown fields. Raw payload changes
+      // invalidate old config history even when a file was renamed in the same batch.
+      const rawChanged = !prior || !configsSemanticEqual(prior.base?.frontmatter.database, entry.base?.frontmatter.database);
+      if (last && !rawChanged && prior?.config === entry.config) continue;
+      if (last && (rawChanged || !configsSemanticEqual(this.dataSource.serializeDatabaseConfig(last),
+          this.dataSource.serializeDatabaseConfig(entry.config)))) {
+        const keep = (item: ScopedHistoryEntry) => item.type !== "config" || item.sourceFile !== entry.sourceFile;
+        this.historyStack = this.historyStack.filter(keep);
+        this.redoStack = this.redoStack.filter(keep);
       }
+      this.configSnapshots.set(key, this.cloneDatabaseConfig(entry.config));
     }
   }
 
-  private getConfigHistoryKey(entry: ViewEntry): string {
-    return `file:${entry.sourcePath}`;
+  private getConfigHistoryKey(entry: ViewEntry): TFile | DatabaseConfig {
+    return entry.sourceFile ?? entry.config;
+  }
+
+  protected renameBoundDatabase(path: string): void {
+    const viewId = this.getConfig()?.id ?? this.suspendedView?.viewId;
+    this.boundDatabasePath = path;
+    this.suspendedView = viewId ? { path, viewId } : undefined;
   }
 
   private restoreViewSelection(sourcePath?: string, viewId?: string): void {
+    if (this.boundDatabasePath !== undefined) {
+      this.currentDbIndex = this.viewEntries.findIndex(entry => entry.sourcePath === this.boundDatabasePath);
+      const views = this.viewEntries[this.currentDbIndex]?.config.views;
+      if (!views && viewId && sourcePath === this.boundDatabasePath) {
+        this.suspendedView = { path: sourcePath, viewId };
+      }
+      const desired = sourcePath === this.boundDatabasePath && viewId ? viewId
+        : this.suspendedView?.path === this.boundDatabasePath ? this.suspendedView.viewId : undefined;
+      this.currentViewIndex = Math.max(0, views?.findIndex(view => view.id === desired) ?? -1);
+      if (views) this.suspendedView = undefined;
+      return;
+    }
     const selection = resolveViewSelection(
       this.viewEntries.map((entry) => ({
         sourcePath: entry.sourcePath,
@@ -1379,6 +1484,7 @@ export class DatabaseView extends FileView {
   }
 
   async onOpen(): Promise<void> {
+    if (this.boundDatabasePath !== undefined) this.rebuildViewEntries();
     this.containerEl_ = this.contentEl;
     this.containerEl_.addClass("note-database-container");
     installNoteHoverPreview(this, this.containerEl_, this.app, this.leaf);
@@ -1801,6 +1907,18 @@ export class DatabaseView extends FileView {
 
   private async createKeyboardRowAfter(address: CellAddress): Promise<void> {
     if (this.creatingKeyboardRow || this.getConfig()?.viewType !== "table" || !this.isLastRenderedTableCell(address)) return;
+    if (this.page.hasMore) {
+      // Tab at a page boundary must not create a file over an unloaded row.
+      const rowPath = this.page.loadMore();
+      const colKey = this.getRenderedTableColumnKeys()[0];
+      if (!rowPath || !colKey) return;
+      const next = { rowPath, colKey };
+      this.cellSelection = { anchor: next, focus: next };
+      this.renderCellSelectionClasses();
+      this.renderSelectionStatusBar();
+      this.scrollCellIntoView(next);
+      return;
+    }
     const row = this.rows.find((candidate) => candidate.file.path === address.rowPath);
     const firstColumnKey = this.getRenderedTableColumnKeys()[0];
     if (!row || !firstColumnKey) return;
@@ -1960,6 +2078,13 @@ export class DatabaseView extends FileView {
   ): void {
     if (!this.containerEl_ || this.getConfig()?.viewType !== "table") return;
     const current: CellAddress = { rowPath: row.file.path, colKey: col.key };
+    // Sorting after an edit can move the row off page. Never apply the old
+    // screen position to the record that took its place.
+    if (!this.page.includes(current.rowPath) && this.rows.some(item => item.file === row.file)) {
+      this.page.reveal(current.rowPath);
+      this.refresh({ reuseRows: true });
+      if (!this.page.includes(current.rowPath)) return;
+    }
     if (intent === "next" && this.isLastRenderedTableCell(current)) {
       void this.createKeyboardRowAfter(current);
       return;
@@ -2385,18 +2510,19 @@ export class DatabaseView extends FileView {
   }
 
   private handleDataChangeBatch(batch: DataChangeBatch): void {
-    const observable = batch.changes.filter((change) => change.sourceInstanceId !== this.instanceId);
+    let observable = batch.changes.filter((change) => change.sourceInstanceId !== this.instanceId);
     if (observable.length === 0) return;
-    if (observable.some((change) => this.isDatabaseDefinitionChange(change))) {
+    const triggering = observable.find(change => this.isDatabaseDefinitionChange(change));
+    if (triggering) {
       // Discover database definition files created or moved into the vault, and
       // remove deleted definitions. Preserve the selected database/view when the
       // sorted list changes around the current entry.
       // 纯回声（重解析后语义全等，典型为自身保存的文件事件丢了 instance 标记）
       // 时 rebuildViewEntries 已沿用旧对象，此处跳过重渲染避免打扰常驻 UI。
+      const boundChanged = observable.some(change => change.path === this.boundDatabasePath);
       const material = this.rebuildViewEntries();
       // opt-in 诊断：记录触发定义变更分支的事件特征（不含路径）。
       if (this.containerEl_) {
-        const triggering = observable.find((change) => this.isDatabaseDefinitionChange(change))!;
         traceDatabaseInteraction(this.containerEl_.ownerDocument, "definitionChange", {
           origin: triggering.origin,
           hasInstanceId: Boolean(triggering.sourceInstanceId),
@@ -2408,8 +2534,17 @@ export class DatabaseView extends FileView {
       if (material) {
         this.rerenderToolbar();
         this.refresh();
+        return;
       }
-      return;
+      if (boundChanged && !this.hasActiveDatabase()) {
+        // No entry changed when a retry exhausted its budget. Replace the progress message.
+        this.refresh();
+        return;
+      }
+      // An unchanged definition may share a batch with actual row edits.
+      const definitions = new Set(this.viewEntries.map(entry => entry.sourcePath));
+      observable = observable.filter(change => change.path !== this.boundDatabasePath && !definitions.has(change.path));
+      if (!observable.length) return;
     }
     const rowPaths = new Set(this.rows.map((row) => row.file.path));
     const sourcePath = this.viewEntries[this.currentDbIndex]?.sourcePath;
@@ -2462,6 +2597,7 @@ export class DatabaseView extends FileView {
   }
 
   private isDatabaseDefinitionChange(change: DataChangeBatch["changes"][number]): boolean {
+    if (change.definitionChanged || change.path === this.boundDatabasePath) return true;
     const knownPaths = this.viewEntries.map((entry) => entry.sourcePath);
     if (knownPaths.includes(change.path) || (change.oldPath && knownPaths.includes(change.oldPath))) return true;
     if (change.kind === "deleted") return false;
@@ -2507,7 +2643,7 @@ export class DatabaseView extends FileView {
     if (!this.containerEl_ || !this.hasActiveDatabase() || paths.length === 0) return false;
     const config = this.getConfig();
     const state = this.vs();
-    if (config.viewType !== "table" || state.searchText.trim()) return false;
+    if (config.pageSize || config.viewType !== "table" || state.searchText.trim()) return false;
     if (config.schema.columns.some((column) => column.type === "rollup")) return false;
     const visibleColumns = getVisibleColumns(config, this.rows, state, this.pendingShowColumns);
     const backlinkComputedKeys = new Set(
@@ -2588,6 +2724,7 @@ export class DatabaseView extends FileView {
       ":scope > .db-table-wrap, :scope > .db-grouped-table"
     );
     if (summary && tableRoot) this.containerEl_.insertBefore(summary, tableRoot);
+    if (this.cellSelection) this.renderCellSelectionClasses();
     this.renderSelectionStatusBar();
 
     const openDetailPath = getOpenRecordDetailPath();
@@ -3195,9 +3332,12 @@ export class DatabaseView extends FileView {
   }
 
   private selectView(index: number): void {
+    if (this.boundDatabasePath !== undefined) return;
     this.closeHeaderPopovers();
+    if (this.pendingNewFilePath) this.cancelPendingReveal();
     this.currentDbIndex = index;
     this.currentViewIndex = 0;
+    this.updateUndoAction();
     this.clearSelection();
     this.clearHeaderPopover();
     this.rerenderToolbar();
@@ -3212,6 +3352,7 @@ export class DatabaseView extends FileView {
     // before switching — render() only calls calendarRenderer.render() for
     // calendar views, so switching away wouldn't trigger cleanup.
     if (this.getConfig()?.viewType === "calendar") this.calendarRenderer.destroy();
+    if (this.pendingNewFilePath && viewIndex !== this.currentViewIndex) this.cancelPendingReveal();
     this.currentViewIndex = viewIndex;
     this.clearSelection();
     this.clearCellSelection();
@@ -3571,6 +3712,7 @@ export class DatabaseView extends FileView {
           if (!live) continue;
           this.replaceDatabaseConfig(live.config, draft.config);
           linkDatabaseSchema(live.config);
+          if (live.sourceFile) live.base = this.dataSource.definitionSnapshot(live.sourceFile);
           this.configSnapshots.set(this.getConfigHistoryKey(live), this.cloneDatabaseConfig(live.config));
         }
       },
@@ -4019,17 +4161,25 @@ export class DatabaseView extends FileView {
     }
   }
 
-  openViewReference(sourcePath: string, viewId?: string): void {
+  openViewReference(sourcePath: string, viewId?: string): boolean {
+    if (this.boundDatabasePath !== undefined && sourcePath !== this.boundDatabasePath) return false;
     this.rebuildViewEntries();
     const index = this.viewEntries.findIndex((entry) => entry.sourcePath === sourcePath);
     if (index >= 0) {
       this.currentDbIndex = index;
       const views = this.viewEntries[index].config.views;
       const viewIndex = viewId ? views.findIndex((view) => view.id === viewId) : -1;
-      this.currentViewIndex = viewIndex >= 0 ? viewIndex : 0;
+      if (viewId || this.boundDatabasePath === undefined) this.currentViewIndex = Math.max(0, viewIndex);
+      this.updateUndoAction();
       this.rerenderToolbar();
       this.refresh({ viewport: "reset-top" });
+      return true;
     }
+    if (this.boundDatabasePath !== undefined) {
+      this.rerenderToolbar();
+      this.refresh();
+    }
+    return false;
   }
 
   /** Re-render toolbar with current state (used after view switch) */
@@ -4159,7 +4309,7 @@ export class DatabaseView extends FileView {
     }
     const diagnostics = [...plan.diagnostics];
     try {
-      const file = await this.dataSource.createNote(
+      const { file, rollback: undoCreate } = await this.dataSource.createNoteWithRollback(
         plan.folder,
         plan.filename,
         plan.frontmatter,
@@ -4193,7 +4343,7 @@ export class DatabaseView extends FileView {
           const dbFile = this.app.vault.getAbstractFileByPath(entry.sourcePath);
           if (dbFile instanceof TFile) {
             this.suppressDataReload(2500);
-            await this.dataSource.updateViewDefFile(dbFile, entry.config, mutationTarget);
+            await this.dataSource.updateViewDefFile(dbFile, entry.config, mutationTarget, { base: entry.base });
           }
           const after = this.cloneDatabaseConfig(entry.config);
           this.configSnapshots.set(this.getConfigHistoryKey(entry), after);
@@ -4205,20 +4355,20 @@ export class DatabaseView extends FileView {
             viewId: config.id,
             before: beforeConfig,
             after,
-            createdFiles: [{ path: file.path }],
-          });
+            createdFiles: [{ path: file.path, file }],
+          }, entry);
         } catch (err) {
           this.replaceDatabaseConfig(entry.config, beforeConfig);
           this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
           try {
-            await this.dataSource.trashNote(file, { sourceInstanceId: this.instanceId });
+            await undoCreate();
           } catch (rollbackErr) {
             console.error("Note Database: failed to roll back created note after option config save failure", rollbackErr);
           }
           throw err;
         }
       } else {
-        this.pushHistory({ type: "created", label: t("undo.createRow"), file: { path: file.path } });
+        this.pushHistory({ type: "created", label: t("undo.createRow"), file: { path: file.path, file } }, entry);
       }
       this.showCreateEntryNotice(file, diagnostics);
       await this.refreshAfterSave();
@@ -4811,7 +4961,6 @@ export class DatabaseView extends FileView {
     const activeAddress = this.cellSelection ? this.getCellSelectionActiveAddress() : null;
     const isFocusCell = activeAddress?.rowPath === address.rowPath
       && activeAddress.colKey === address.colKey;
-    if (!this.tableRenderer.windowed) td.toggleClass("db-cell-range-selected", this.isCellSelected(address.rowPath, address.colKey));
     td.toggleClass("db-cell-focus", isFocusCell);
     td.toggleClass("db-cell-cut-source", Boolean(this.pendingCellCut?.addressKeys.has(`${address.rowPath}\u0000${address.colKey}`)));
     td.tabIndex = -1;
@@ -4880,10 +5029,6 @@ export class DatabaseView extends FileView {
   private isInteractiveCellTarget(target: EventTarget | null): boolean {
     return isHTMLElement(target) &&
       Boolean(target.closest("input, textarea, select, button, a, .db-cell-fill-handle, .db-cell-editing"));
-  }
-
-  private isCellSelected(rowPath: string, colKey: string): boolean {
-    return this.getSelectedCellAddressSet().has(`${rowPath}\u0000${colKey}`);
   }
 
   private getSelectedCellAddressSet(): Set<string> {
@@ -5616,7 +5761,10 @@ export class DatabaseView extends FileView {
   private async executeRecordButton(row: RowData, col: ColumnDef): Promise<void> {
     if (this.buttonHistoryDamaged) throw new Error(t("button.workflow.historyBlocked"));
     await withRecordButtonLock(this.dataSource, row.file.path, async () => {
-      const db = this.getActiveDb();
+      const entry = this.getCurrentEntry();
+      if (!entry) throw new Error(t("button.configurationChanged"));
+      const { config: db, sourcePath } = entry;
+      const valid = this.dataSource.definitionWriteGuard(sourcePath, db.id);
       const live = db.schema.columns.find((candidate) => candidate.key === col.key);
       if (live?.type !== "button") throw new Error(t("button.configurationChanged"));
       validateRecordButton(live.buttonConfig, db.schema.columns);
@@ -5624,20 +5772,23 @@ export class DatabaseView extends FileView {
       const schema = JSON.stringify(db.schema.columns);
       const path = row.file.path;
       const assertCurrent = (): void => {
-        if (this.getActiveDb() !== db || JSON.stringify(db.schema.columns) !== schema ||
+        if (!valid() || this.getActiveDb() !== db || JSON.stringify(db.schema.columns) !== schema ||
             this.app.vault.getAbstractFileByPath(path) !== row.file || this.applyingHistory) throw new Error(t("button.configurationChanged"));
       };
       if (button.steps) {
         await this.saveConfigImmediately();
         assertCurrent();
         const plan = await prepareButtonWorkflow(this.app, this.dataSource, db, path, button, this.instanceId, () => {
-          if (this.getActiveDb()?.id !== db.id) throw new Error(t("button.configurationChanged"));
+          // Replays start a fresh operation after recovery. Compensation checks only the target.
+          if (!(this.applyingHistory ?? valid)() || this.getActiveDb()?.id !== db.id) {
+            throw new Error(t("button.configurationChanged"));
+          }
         });
         if (plan.requiresConfirmation && await confirmWithModal(this.app, { title: button.label, message: plan.summary, confirmText: t("button.run") }) !== true) return;
         assertCurrent(); await plan.verify();
         this.suppressDataReload(1200);
         await this.executeWorkflowSteps(plan.steps, "forward");
-        if (plan.steps.length) this.pushHistory({ type: "workflow", label: button.label, steps: plan.steps });
+        if (plan.steps.length) this.pushHistory({ type: "workflow", label: button.label, steps: plan.steps }, entry);
         await this.refreshAfterSave(); this.rerenderToolbar();
         new Notice(t("button.completed", { label: button.label }));
         try { await plan.open(); } catch (error) { new Notice(t("button.workflow.openFailed", { error: String(error) })); }
@@ -5652,7 +5803,7 @@ export class DatabaseView extends FileView {
       if (!Object.keys(prepared.writes).length) { new Notice(t("button.noChanges")); return; }
       this.suppressDataReload(1200);
       await this.dataSource.patchFrontmatter(path, prepared.before, prepared.writes, assertCurrent);
-      this.pushHistory({ type: "button", label: button.label, file: row.file, path, before: prepared.before, after: prepared.after });
+      this.pushHistory({ type: "button", label: button.label, file: row.file, path, before: prepared.before, after: prepared.after }, entry);
       await this.refreshAfterSave();
       this.rerenderToolbar();
       new Notice(t(this.rows.some((candidate) => candidate.file.path === path) ? "button.completed" : "button.leftView", { label: button.label }));
@@ -5940,6 +6091,8 @@ export class DatabaseView extends FileView {
     col: ColumnDef,
     change: CellEditChange
   ): Promise<void> {
+    const source = this.getCurrentEntry();
+    if (!source) return;
     const rollback = {
       ...change,
       newValue: change.oldExists ? this.cloneFillValue(change.oldValue) : null,
@@ -5958,7 +6111,7 @@ export class DatabaseView extends FileView {
       this.updateCellDOM(row, col);
       throw error;
     }
-    this.pushHistory({ type: "cells", label: t("undo.editCell"), changes: [change] });
+    this.pushHistory({ type: "cells", label: t("undo.editCell"), changes: [change] }, source);
     if (this.canApplyCellChangeOptimistically(col)) return;
     await this.refreshAfterSave();
     this.restorePreservedCellSelectionAfterRefresh();
@@ -6748,7 +6901,7 @@ export class DatabaseView extends FileView {
         dbId: entry.config.id,
         dbPath: entry.sourcePath,
         sourceInstanceId: this.instanceId,
-      });
+      }, { base: entry.base });
       this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
     }
     if (touched.size > 0) {
@@ -6851,46 +7004,39 @@ export class DatabaseView extends FileView {
     await this.saveViewEntryConfig(entry, mutation);
   }
 
-  private async saveViewEntryConfig(entry: ViewEntry, mutation?: ViewConfigMutation, metadata?: ConfigSaveMetadata): Promise<void> {
-    this.recordConfigHistory(entry, mutation?.viewId, metadata);
-    const file = this.app.vault.getAbstractFileByPath(entry.sourcePath);
-    if (file instanceof TFile) {
-      this.suppressDataReload(2500);
-      await this.dataSource.updateViewDefFile(file, entry.config, mutation);
+  private async saveViewEntryConfig(entry: ViewEntry, mutation?: ViewConfigMutation, metadata?: ConfigSaveMetadata | PendingConfigSave): Promise<void> {
+    if (metadata && "valid" in metadata && !metadata.valid()) {
+      await this.dataSource.waitForPendingRead(entry.sourcePath);
+      if (!metadata.valid()) throw new Error(t("button.configurationChanged"));
     }
-    this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
-    this.updateUndoAction();
-  }
+    const file = this.app.vault.getAbstractFileByPath(entry.sourcePath);
+    if (!(file instanceof TFile)) throw new Error(t("button.configurationChanged"));
+    const details = metadata ?? this.consumePendingConfigMetadata();
+    const viewId = mutation?.viewId ?? this.getConfig()?.id;
+    const after = this.cloneDatabaseConfig(entry.config);
+    this.suppressDataReload(2500);
+    const saving = this.savingConfigs ??= new Map<string, Promise<unknown>>();
+    const commit = this.dataSource.updateViewDefFile(file, after, mutation, { base: entry.base });
+    saving.set(entry.sourcePath, commit);
+    try {
+      await commit;
+    } finally {
+      if (saving.get(entry.sourcePath) === commit) saving.delete(entry.sourcePath);
+    }
 
-  private recordConfigHistory(entry: ViewEntry, viewId?: string, metadata?: ConfigSaveMetadata): void {
-    if (this.applyingHistory) return;
+    // A second edit may already be in memory. Only the submitted snapshot belongs in history.
     const key = this.getConfigHistoryKey(entry);
     const before = this.configSnapshots.get(key);
-    if (!before) {
-      this.configSnapshots.set(key, this.cloneDatabaseConfig(entry.config));
-      if (!metadata) this.pendingConfigCellChanges = null;
-      return;
-    }
-    const after = this.cloneDatabaseConfig(entry.config);
-    const cellChanges = (metadata?.cellChanges || this.pendingConfigCellChanges)?.map((change) => this.cloneCellChange(change)) || [];
-    if (!metadata) this.pendingConfigCellChanges = null;
-    if (metadata?.skipHistory && !metadata.undoLabel && cellChanges.length === 0) {
-      this.configSnapshots.set(key, after);
-      return;
-    }
-    if (JSON.stringify(before) === JSON.stringify(after) && cellChanges.length === 0) return;
-    const label = metadata?.undoLabel || this.pendingUndoLabel || t("undo.viewConfig");
-    if (!metadata) this.pendingUndoLabel = null;
+    this.configSnapshots.set(key, after);
+    if (this.applyingHistory || !before) return;
+    const cellChanges = details.cellChanges || [];
+    if (details.skipHistory && !details.undoLabel && !cellChanges.length) return;
+    if (!cellChanges.length && JSON.stringify(before) === JSON.stringify(after)) return;
     this.pushHistory({
-      type: "config",
-      label,
-      dbId: entry.config.id,
-      dbPath: entry.sourcePath,
-      viewId: viewId || this.getConfig()?.id,
-      before,
-      after,
-      cellChanges: cellChanges.length > 0 ? cellChanges : undefined,
-    });
+      type: "config", label: details.undoLabel || t("undo.viewConfig"),
+      dbId: after.id, dbPath: entry.sourcePath, viewId, before, after,
+      cellChanges: cellChanges.length ? cellChanges : undefined,
+    }, entry);
   }
 
   private scheduleViewStateSave(): void {
@@ -6966,7 +7112,7 @@ export class DatabaseView extends FileView {
         mutation: this.mergeConfigMutation(this.pendingConfigSave.mutation, mutation),
         ...this.mergeConfigSaveMetadata(this.pendingConfigSave, metadata),
       }
-      : { entry, mutation, ...metadata };
+      : { entry, mutation, ...metadata, valid: this.dataSource.definitionWriteGuard(entry.sourcePath, entry.config.id, true) };
     if (this.renameConfigTransactionActive) return;
     this.armPendingConfigSaveTimer();
   }
@@ -6988,7 +7134,7 @@ export class DatabaseView extends FileView {
     }, 300);
   }
 
-  private render(): void {
+  private render(reuseRows = false): void {
     this.tableRenderer.releaseRows();
     this.groupCollapse.clear();
     this.applyDisplayWidth();
@@ -6996,6 +7142,20 @@ export class DatabaseView extends FileView {
     this.containerEl_?.toggleClass("has-selection-status", false);
     if (!this.hasActiveDatabase()) {
       this.applyViewTypeClass("table");
+      this.rows = [];
+      this.selectedRows.clear();
+      this.cellSelection = null;
+      if (this.boundDatabasePath !== undefined) {
+        // A form and its submit handler live outside the normal row cleanup selector.
+        this.formRenderer.destroy();
+        this.calendarRenderer.destroy();
+        this.calendarTimelineRenderer.destroy();
+        this.chartRenderer.destroy();
+        this.timelineInvalidEventsScanner.clear();
+        this.invalidateActiveBulkEditor();
+        this.showColumnManager = this.showFilterPanel = this.showSortPanel = this.showViewConfigPanel = false;
+        this.containerEl_?.empty();
+      }
       this.renderEmptyDashboard();
       return;
     }
@@ -7014,42 +7174,36 @@ export class DatabaseView extends FileView {
       });
       return;
     }
-    let records: NoteRecord[];
-    try {
-      records = this.includePendingNewRecords(this.dataSource.getRecordsForConfig(this.getEffectiveConfig(dbConfig)));
-    } catch (e) {
-      this.containerEl_?.createDiv({
-        cls: "db-empty",
-        text: t("errors.readFolderFailed", { error: String(e) }),
-      });
-      return;
-    }
-
-    if (this.initializeManualRanksForRecords(config, records)) {
-      // Auto-init of manual ranks must not create an undo history entry.
-      // Write directly instead of going through scheduleConfigSave → recordConfigHistory,
-      // and keep the config snapshot in sync so the next config save won't diff
-      // against a stale snapshot and create a spurious undo entry.
-      const entry = this.getCurrentEntry();
-      if (entry) {
-        this.suppressDataReload(2500);
-        const file = this.app.vault.getAbstractFileByPath(entry.sourcePath);
-        if (file instanceof TFile) {
-          void this.dataSource.updateViewDefFile(file, entry.config).catch((err) => {
-            console.error("Note Database: failed to persist auto-init manual ranks", err);
-          });
-        }
-        this.configSnapshots.set(
-          this.getConfigHistoryKey(entry),
-          this.cloneDatabaseConfig(entry.config)
-        );
-      }
-    }
     // 按当前视图的年份显示策略写入全局，供 DateTimeFormat.shouldShowYear 读取。
     setDateDisplayMode(config.yearDisplayMode || "always");
-    const pipelineConfig = config.viewType === "chart" ? { ...config, manualOrder: undefined } : config;
-    this.rows = this.buildRowsWithRelations(records, pipelineConfig, this.vs(), dbConfig, true);
-    this.timelineInvalidRowsVersion += 1;
+    if (!reuseRows) {
+      let records: NoteRecord[];
+      try {
+        records = this.includePendingNewRecords(this.dataSource.getRecordsForConfig(this.getEffectiveConfig(dbConfig)));
+      } catch (e) {
+        this.containerEl_?.createDiv({
+          cls: "db-empty",
+          text: t("errors.readFolderFailed", { error: String(e) }),
+        });
+        return;
+      }
+
+      if (this.initializeManualRanksForRecords(config, records)) {
+        // Use the same commit order as a pending view edit, without a separate undo entry.
+        const entry = this.getCurrentEntry();
+        if (entry) {
+          void this.saveViewEntryConfig(entry, undefined, {
+            undoLabel: null, cellChanges: null, skipHistory: true,
+          }).catch(error => this.reportConfigSaveFailure(error));
+        }
+      }
+      const pipelineConfig = config.viewType === "chart" ? { ...config, manualOrder: undefined } : config;
+      this.rows = this.buildRowsWithRelations(records, pipelineConfig, this.vs(), dbConfig, true);
+      this.timelineInvalidRowsVersion += 1;
+    }
+    this.page.begin(config, this.vs(), this.getCurrentEntry()?.sourcePath ?? dbConfig.id, this.currentViewIndex,
+      this.pendingSearchResultRevealPath ?? this.pendingNewFilePath,
+      () => this.refresh({ viewport: "preserve-raw", reuseRows: true }), this.selectedRows.size > 0);
 
     // 幂等清掉表单视图的自建节点（tab 切换不走 setViewType，残留会压在新视图顶部）。
     if (config.viewType !== "form") this.formRenderer.destroy();
@@ -7074,6 +7228,13 @@ export class DatabaseView extends FileView {
       this.renderGroupedTable(config, this.vs().groupByField);
     } else {
       this.renderTable(config);
+    }
+    if (config.viewType !== "timeline") this.page.renderFooter(this.containerEl_);
+    if (this.selectedRows.size || this.lastSelectedRowPath) {
+      const selectedCount = this.selectedRows.size;
+      for (const path of this.selectedRows) if (!this.page.canSelect(path)) this.selectedRows.delete(path);
+      if (this.selectedRows.size !== selectedCount) this.invalidateActiveBulkEditor();
+      if (this.lastSelectedRowPath && !this.page.canSelect(this.lastSelectedRowPath)) this.lastSelectedRowPath = null;
     }
     if (config.viewType === "chart") this.renderSummary(config);
     this.renderCalendarTimelineSearchResultsPanel(config);
@@ -7285,7 +7446,7 @@ export class DatabaseView extends FileView {
     this.refresh();
   }
 
-  private renderEmptyDashboard(): void {
+  protected renderEmptyDashboard(): void {
     const empty = this.containerEl_?.createDiv({ cls: "db-empty db-empty-dashboard" });
     empty?.createDiv({ cls: "db-empty-title", text: t("empty.noDatabases") });
     const button = empty?.createEl("button", {
@@ -7765,7 +7926,7 @@ export class DatabaseView extends FileView {
       });
       deleteBtn.onclick = () => { void this.deleteSelectedRows(); };
     }
-    if (this.historyStack.length > 0) {
+    if (this.historyIndex(this.historyStack) >= 0) {
       const undoBtn = bar.createEl("button", {
         cls: "db-selection-action db-selection-undo",
         text: t("toolbar.undo"),
@@ -8157,8 +8318,8 @@ export class DatabaseView extends FileView {
     const path = this.pendingSearchResultRevealPath;
     if (!path || !this.containerEl_) return;
     const target = this.findRenderedRowElement(path);
-    if (!target) return;
     this.pendingSearchResultRevealPath = undefined;
+    if (!target) return;
     window.requestAnimationFrame(() => {
       if (!target.isConnected) return;
       revealCalendarTimelineSearchResult(target);
@@ -8266,13 +8427,16 @@ export class DatabaseView extends FileView {
     }, 350);
   }
 
-  private clearPendingNewRow(clearTimer = true): void {
-    const path = this.pendingNewFilePath;
+  private clearPendingNewRow(): void {
+    if (this.pendingNewFilePath) this.pendingNewRecords.delete(this.pendingNewFilePath);
+    this.cancelPendingReveal();
+  }
+
+  private cancelPendingReveal(): void {
     this.pendingNewFilePath = undefined;
-    if (path) this.pendingNewRecords.delete(path);
     this.pendingNewRowCellFocus = undefined;
     this.creatingKeyboardRow = false;
-    if (clearTimer && this.pendingNewRevealTimer !== null) {
+    if (this.pendingNewRevealTimer !== null) {
       window.clearTimeout(this.pendingNewRevealTimer);
       this.pendingNewRevealTimer = null;
     }
@@ -8325,6 +8489,16 @@ export class DatabaseView extends FileView {
     }
   }
 
+  private async rollbackConfig(rollback: (() => Promise<void>) | undefined): Promise<void> {
+    if (!rollback) return;
+    try {
+      await rollback();
+    } catch (error) {
+      console.error("Note Database: failed to roll back database config", error);
+      new Notice(t("button.configurationChanged"));
+    }
+  }
+
   private async renameFileWithHistory(row: RowData, newName: string): Promise<boolean> {
     const entry = this.getCurrentEntry();
     if (!entry) return false;
@@ -8345,13 +8519,13 @@ export class DatabaseView extends FileView {
     const after = this.cloneDatabaseConfig(entry.config);
     const configChanged = JSON.stringify(before) !== JSON.stringify(after);
     const dbFile = this.app.vault.getAbstractFileByPath(entry.sourcePath);
-    let renamed = false;
+    let renamed: RenameBatch | undefined;
+    let rollback: (() => Promise<void>) | undefined;
     try {
-      await this.executeFileRenamesAtomically(plan.changes, "new");
-      renamed = true;
+      renamed = await this.executeFileRenamesAtomically(plan.changes, "new");
       if (configChanged && dbFile instanceof TFile) {
         this.suppressDataReload(2500);
-        await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget());
+        rollback = await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget(), { reversible: true, base: entry.base });
       }
       this.configSnapshots.set(this.getConfigHistoryKey(entry), after);
       this.pushHistory({
@@ -8363,7 +8537,8 @@ export class DatabaseView extends FileView {
         before,
         after,
         fileRenames: plan.changes,
-      });
+        renamedFiles: renamed.files,
+      }, entry);
       this.remapTransientRecordPaths(plan.changes, "new");
       await this.refreshAfterSave();
       if (this.cellSelection) this.restorePreservedCellSelectionAfterRefresh();
@@ -8372,20 +8547,8 @@ export class DatabaseView extends FileView {
     } catch (err) {
       this.replaceDatabaseConfig(entry.config, before);
       this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
-      if (configChanged && dbFile instanceof TFile) {
-        try {
-          await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget());
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back file rename config", rollbackErr);
-        }
-      }
-      if (renamed) {
-        try {
-          await this.executeFileRenamesAtomically(plan.changes, "old");
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back file rename", rollbackErr);
-        }
-      }
+      await this.rollbackConfig(rollback);
+      await renamed?.rollback();
       new Notice(t("errors.renameFailed", { error: String(err) }));
       return false;
     }
@@ -8394,8 +8557,11 @@ export class DatabaseView extends FileView {
   private async executeFileRenamesAtomically(
     changes: FileRenameChange[],
     direction: "old" | "new",
-  ): Promise<void> {
-    if (changes.length === 0) return;
+    expectedFiles?: TFile[],
+  ): Promise<RenameBatch> {
+    const entry = this.getCurrentEntry();
+    if (!entry) throw new Error(t("button.configurationChanged"));
+    const valid = this.dataSource.definitionWriteGuard(entry.sourcePath, entry.config.id);
     const moves = changes.map((change) => ({
       sourcePath: direction === "new" ? change.oldPath : change.newPath,
       targetPath: direction === "new" ? change.newPath : change.oldPath,
@@ -8405,11 +8571,12 @@ export class DatabaseView extends FileView {
     const occupiedByKey = new Map(
       this.app.vault.getMarkdownFiles().map((file) => [file.path.normalize("NFC").toLowerCase(), file] as const),
     );
-    const stages: Array<{ file: TFile; sourcePath: string; targetPath: string; tempPath: string }> = [];
+    const stages: RenameStage[] = [];
     for (let index = 0; index < moves.length; index++) {
       const move = moves[index];
       const file = this.app.vault.getAbstractFileByPath(move.sourcePath);
       if (!(file instanceof TFile)) throw new Error(`Rename source no longer exists: ${move.sourcePath}`);
+      if (expectedFiles) assertWriteValid(() => file === expectedFiles[index]);
       const targetKey = move.targetPath.normalize("NFC").toLowerCase();
       if (targetKeys.has(targetKey)) throw new Error(`Duplicate rename target: ${move.targetPath}`);
       targetKeys.add(targetKey);
@@ -8424,25 +8591,25 @@ export class DatabaseView extends FileView {
       });
     }
 
+    const rollback = () => this.rollbackFileRenameStages(stages);
     try {
-      for (const stage of stages) {
-        this.suppressDataReload(2500);
-        await this.dataSource.renameNote(
-          stage.file,
-          stage.tempPath,
-          { sourceInstanceId: this.instanceId }
-        );
+      for (const staging of [true, false]) {
+        for (const stage of stages) {
+          const from = staging ? stage.sourcePath : stage.tempPath;
+          const to = staging ? stage.tempPath : stage.targetPath;
+          this.suppressDataReload(2500);
+          await this.dataSource.renameNoteGuarded(stage.file, to, {
+            sourceInstanceId: this.instanceId,
+            assertWritable: () => assertWriteValid(() => valid() && stage.file.path === from
+              && this.getCurrentEntry()?.sourcePath === entry.sourcePath),
+          });
+          stage.movedTo = to;
+          assertWriteValid(() => valid() && stage.file.path === to && this.app.vault.getAbstractFileByPath(to) === stage.file);
+        }
       }
-      for (const stage of stages) {
-        this.suppressDataReload(2500);
-        await this.dataSource.renameNote(
-          stage.file,
-          stage.targetPath,
-          { sourceInstanceId: this.instanceId }
-        );
-      }
+      return { files: stages.map(stage => stage.file), rollback };
     } catch (err) {
-      await this.rollbackFileRenameStages(stages);
+      await rollback();
       throw err;
     }
   }
@@ -8460,34 +8627,29 @@ export class DatabaseView extends FileView {
     }
   }
 
-  private async rollbackFileRenameStages(
-    stages: Array<{ file: TFile; sourcePath: string; targetPath: string; tempPath: string }>,
-  ): Promise<void> {
-    const moved = stages.filter((stage) => stage.file.path !== stage.sourcePath);
-    const restaged: Array<{ stage: typeof stages[number]; tempPath: string }> = [];
+  private async rollbackFileRenameStages(stages: RenameStage[]): Promise<void> {
+    const moved = stages.filter(stage => stage.movedTo && stage.file.path === stage.movedTo);
+    const restaged: Array<{ stage: RenameStage; tempPath: string }> = [];
     for (let index = 0; index < moved.length; index++) {
       const stage = moved[index];
       try {
-        const tempPath = this.getTemporaryRenamePath(stage.sourcePath, stages.length + index);
-        this.suppressDataReload(2500);
-        await this.dataSource.renameNote(
-          stage.file,
-          tempPath,
-          { sourceInstanceId: this.instanceId }
-        );
+        assertWriteValid(() => stage.file.path === stage.movedTo);
+        let tempPath = stage.tempPath;
+        if (stage.movedTo === stage.targetPath) {
+          tempPath = this.getTemporaryRenamePath(stage.sourcePath, stages.length + index);
+          this.suppressDataReload(2500);
+          await this.dataSource.renameNoteGuarded(stage.file, tempPath, { sourceInstanceId: this.instanceId });
+        }
         restaged.push({ stage, tempPath });
       } catch (rollbackErr) {
         console.error("Note Database: failed to stage file rename rollback", rollbackErr);
       }
     }
-    for (const { stage } of restaged) {
+    for (const { stage, tempPath } of restaged) {
       try {
+        assertWriteValid(() => stage.file.path === tempPath);
         this.suppressDataReload(2500);
-        await this.dataSource.renameNote(
-          stage.file,
-          stage.sourcePath,
-          { sourceInstanceId: this.instanceId }
-        );
+        await this.dataSource.renameNoteGuarded(stage.file, stage.sourcePath, { sourceInstanceId: this.instanceId });
       } catch (rollbackErr) {
         console.error("Note Database: failed to restore file rename source", rollbackErr);
       }
@@ -8592,6 +8754,7 @@ export class DatabaseView extends FileView {
     if (col.type === "computed" || col.type === "rollup" || isFileFieldKey(col.key)) return false;
     const config = this.getConfig();
     if (!config) return false;
+    if (config.summaryRules?.some(rule => config.pageSize || rule.field === col.key)) return false;
     const state = this.vs();
     const groupField = config.viewType === "board"
       ? config.boardGroupField || state.groupByField || this.getDefaultBoardField(config)
@@ -8616,6 +8779,8 @@ export class DatabaseView extends FileView {
     label: string,
     reconcileAfterWrite = false,
   ): Promise<void> {
+    const source = this.getCurrentEntry();
+    if (!source) return;
     this.suppressDataReload(1200);
     const rollback: CellEditChange = {
       ...change,
@@ -8653,7 +8818,7 @@ export class DatabaseView extends FileView {
       new Notice(t("errors.updateFailed", { error: String(err) }));
       return;
     }
-    this.pushHistory({ type: "cells", label, changes: [change] });
+    this.pushHistory({ type: "cells", label, changes: [change] }, source);
     if (!reconcileAfterWrite) return;
     await this.refreshAfterSave();
     this.rerenderToolbar();
@@ -8896,50 +9061,50 @@ export class DatabaseView extends FileView {
     return this.cloneCellChange(change);
   }
 
-  private async applyFrontmatterChanges(changes: CellEditChange[], direction: "old" | "new"): Promise<void> {
-    const updatesByPath = new Map<string, { file: TFile; updates: Record<string, unknown> }>();
-    for (const change of changes) {
-      const file = this.app.vault.getAbstractFileByPath(change.path);
-      if (!(file instanceof TFile)) continue;
-      const entry = updatesByPath.get(change.path) || { file, updates: {} };
-      if (direction === "old") {
-        entry.updates[change.key] = change.oldExists ? this.cloneFillValue(change.oldValue) : null;
-      } else {
-        entry.updates[change.key] = this.cloneFillValue(change.newValue);
-      }
-      updatesByPath.set(change.path, entry);
-    }
-    for (const entry of updatesByPath.values()) {
-      await this.dataSource.updateFrontmatter(
-        entry.file,
-        entry.updates,
-        { sourceInstanceId: this.instanceId }
-      );
-    }
-  }
-
-  private async applyFrontmatterChangesAtomically(
-    changes: CellEditChange[],
-    direction: "old" | "new",
-  ): Promise<void> {
+  /** Group fields under one host lock. Both directions verify the exact values and file identity. */
+  private cellSteps(changes: CellEditChange[]): ReversibleDataStep[] {
     const byPath = new Map<string, CellEditChange[]>();
     for (const change of changes) {
       const list = byPath.get(change.path) || [];
       list.push(change);
       byPath.set(change.path, list);
     }
-    const applied: CellEditChange[] = [];
-    try {
-      for (const pathChanges of byPath.values()) {
-        await this.applyFrontmatterChanges(pathChanges, direction);
-        applied.push(...pathChanges);
+    const source = this.getCurrentEntry();
+    const valid = source && this.dataSource.definitionWriteGuard(source.sourcePath, source.config.id);
+    return Array.from(byPath, ([path, group]) => {
+      const before: Record<string, FrontmatterKeySnapshot> = {};
+      const after: Record<string, FrontmatterKeySnapshot> = {};
+      for (const change of group) {
+        before[change.key] = change.oldExists ? { exists: true, value: change.oldValue } : { exists: false };
+        after[change.key] = change.newValue === null ? { exists: false } : { exists: true, value: change.newValue };
       }
-    } catch (err) {
-      if (applied.length > 0) {
-        await this.applyFrontmatterChanges(applied, direction === "new" ? "old" : "new");
-      }
-      throw err;
+      return { description: path, apply: async (direction, compensating) => {
+        const [expected, desired] = direction === "forward" ? [before, after] : [after, before];
+        const writes: Record<string, FrontmatterWrite> = {};
+        for (const [key, value] of Object.entries(desired)) {
+          writes[key] = value.exists ? { kind: "set", value: value.value } : { kind: "delete" };
+        }
+        await this.dataSource.patchFrontmatter(path, expected, writes, () => {
+          assertWriteValid(() => this.app.vault.getAbstractFileByPath(path) === group[0].file);
+          if (!compensating) {
+            assertWriteValid(() => !!valid?.() && this.getCurrentEntry()?.sourcePath === source?.sourcePath);
+          }
+        });
+      } };
+    });
+  }
+
+  private async applyFrontmatterChangesAtomically(changes: CellEditChange[], direction: "old" | "new"): Promise<void> {
+    await executeDataSteps(this.cellSteps(changes), direction === "new" ? "forward" : "reverse");
+  }
+
+  private async compensateCellChanges(changes: CellEditChange[], direction: "old" | "new" = "old"): Promise<void> {
+    let failure: Error | undefined;
+    for (const step of this.cellSteps(changes).reverse()) {
+      try { await step.apply(direction === "new" ? "forward" : "reverse", true); }
+      catch (error) { failure ??= error instanceof Error ? error : new Error(String(error)); }
     }
+    if (failure) throw failure;
   }
 
   private async applyTableFill(plan: BatchTargetPlan, value: unknown): Promise<void> {
@@ -9159,10 +9324,16 @@ export class DatabaseView extends FileView {
 
   private async pasteCellsFromClipboard(): Promise<void> {
     if (!this.cellSelection) return;
+    const selection = this.cellSelection;
     const text = await navigator.clipboard.readText();
+    if (selection !== this.cellSelection) return;
     const matrix = parseClipboardTable(text);
     if (matrix.length === 0 || matrix.every((row) => row.length === 0)) return;
     const plan = this.getPasteTargetPlan(matrix);
+    if (plan.layout?.newRows && this.page.hasMore) {
+      new Notice(t("pagination.paste"));
+      return;
+    }
     const changes: CellEditChange[] = [];
     const renameRequests: FileRenameRequest[] = [];
     let skipped = plan.skipped;
@@ -9264,18 +9435,16 @@ export class DatabaseView extends FileView {
     const after = this.cloneDatabaseConfig(entry.config);
     const configChanged = JSON.stringify(before) !== JSON.stringify(after);
     const dbFile = this.app.vault.getAbstractFileByPath(entry.sourcePath);
-    let renamed = false;
-    let configWriteAttempted = false;
+    let renamed: RenameBatch | undefined;
+    let rollback: (() => Promise<void>) | undefined;
     let remappedChanges: CellEditChange[] = [];
     const applied: CellEditChange[] = [];
     try {
-      await this.executeFileRenamesAtomically(fileRenames, "new");
-      renamed = true;
+      renamed = await this.executeFileRenamesAtomically(fileRenames, "new");
       remappedChanges = this.remapCellChangePaths(changes, fileRenames, "new");
       if (configChanged && dbFile instanceof TFile) {
-        configWriteAttempted = true;
         this.suppressDataReload(2500);
-        await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget());
+        rollback = await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget(), { reversible: true, base: entry.base });
       }
       const byPath = new Map<string, CellEditChange[]>();
       for (const change of remappedChanges) {
@@ -9297,27 +9466,14 @@ export class DatabaseView extends FileView {
     } catch (err) {
       if (applied.length > 0) {
         try {
-          await this.applyFrontmatterChanges(applied, "old");
+          await this.compensateCellChanges(applied);
         } catch (rollbackErr) {
           console.error("Note Database: failed to roll back renamed paste values", rollbackErr);
         }
       }
       this.replaceDatabaseConfig(entry.config, before);
-      if (configWriteAttempted && dbFile instanceof TFile) {
-        try {
-          this.suppressDataReload(2500);
-          await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget());
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back renamed paste config", rollbackErr);
-        }
-      }
-      if (renamed) {
-        try {
-          await this.executeFileRenamesAtomically(fileRenames, "old");
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back pasted file names", rollbackErr);
-        }
-      }
+      await this.rollbackConfig(rollback);
+      await renamed?.rollback();
       this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
       new Notice(t("errors.batchFillFailed", { error: String(err) }));
       return;
@@ -9334,7 +9490,8 @@ export class DatabaseView extends FileView {
       after,
       cellChanges: changes.length > 0 ? changes.map((change) => this.cloneCellChange(change)) : undefined,
       fileRenames: fileRenames.map((change) => ({ ...change })),
-    });
+      renamedFiles: renamed.files,
+    }, entry);
     this.remapTransientRecordPaths(fileRenames, "new");
     await this.refreshAfterSave();
     if (this.cellSelection) this.restorePreservedCellSelectionAfterRefresh();
@@ -9436,10 +9593,10 @@ export class DatabaseView extends FileView {
       ? this.mergeCellChanges(pendingCut.clearChanges, targetChanges)
       : this.mergeCellChanges(targetChanges);
     const before = this.cloneDatabaseConfig(entry.config);
-    const created: Array<{ file: TFile; plan: CreateEntryPlan; diagnostics: CreateEntryDiagnostic[] }> = [];
+    const created: Array<{ file: TFile; undoCreate: () => Promise<void>; plan: CreateEntryPlan; diagnostics: CreateEntryDiagnostic[] }> = [];
     const applied: CellEditChange[] = [];
-    let renamed = false;
-    let configWriteAttempted = false;
+    let renamed: RenameBatch | undefined;
+    let rollback: (() => Promise<void>) | undefined;
     let remappedChanges: CellEditChange[] = [];
 
     try {
@@ -9474,8 +9631,7 @@ export class DatabaseView extends FileView {
       });
 
       if (fileRenames.length > 0) {
-        await this.executeFileRenamesAtomically(fileRenames, "new");
-        renamed = true;
+        renamed = await this.executeFileRenamesAtomically(fileRenames, "new");
       }
       remappedChanges = this.remapCellChangePaths(combinedChanges, fileRenames, "new");
       const renamePathMap = new Map(fileRenames.map((change) => [change.oldPath, change.newPath]));
@@ -9483,7 +9639,7 @@ export class DatabaseView extends FileView {
       let afterPath = rowPaths[rowPaths.length - 1];
       for (const { createPlan, requestedFileName, template } of createPlans) {
         this.suppressDataReload(2500);
-        const file = await this.dataSource.createNote(
+        const { file, rollback: undoCreate } = await this.dataSource.createNoteWithRollback(
           createPlan.folder,
           createPlan.filename,
           createPlan.frontmatter,
@@ -9494,7 +9650,7 @@ export class DatabaseView extends FileView {
         if ((createPlan.hasExactFilenameRule || requestedFileName) && file.basename !== createPlan.filename) {
           diagnostics.push({ reason: "filenameSuffix", detail: file.basename });
         }
-        created.push({ file, plan: createPlan, diagnostics });
+        created.push({ file, undoCreate, plan: createPlan, diagnostics });
         if (template?.engine === "templater") {
           try {
             await runTemplaterOnCreatedFile(this.app, file);
@@ -9510,9 +9666,8 @@ export class DatabaseView extends FileView {
       const configChanged = JSON.stringify(before) !== JSON.stringify(after);
       const dbFile = this.app.vault.getAbstractFileByPath(entry.sourcePath);
       if (configChanged && dbFile instanceof TFile) {
-        configWriteAttempted = true;
         this.suppressDataReload(2500);
-        await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget());
+        rollback = await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget(), { reversible: true, base: entry.base });
       }
 
       const byPath = new Map<string, CellEditChange[]>();
@@ -9535,7 +9690,7 @@ export class DatabaseView extends FileView {
         applied.push(...pathChanges);
       }
 
-      const createdFiles = created.map(({ file }) => ({ path: file.path }));
+      const createdFiles = created.map(({ file }) => ({ path: file.path, file }));
       this.configSnapshots.set(this.getConfigHistoryKey(entry), after);
       this.pushHistory({
         type: "config",
@@ -9550,7 +9705,8 @@ export class DatabaseView extends FileView {
           : undefined,
         createdFiles,
         fileRenames: fileRenames.length > 0 ? fileRenames.map((change) => ({ ...change })) : undefined,
-      });
+        renamedFiles: renamed?.files,
+      }, entry);
 
       const expiresAt = Date.now() + 8000;
       for (const item of created) {
@@ -9588,36 +9744,21 @@ export class DatabaseView extends FileView {
     } catch (err) {
       if (applied.length > 0) {
         try {
-          await this.applyFrontmatterChanges(applied, "old");
+          await this.compensateCellChanges(applied);
         } catch (rollbackErr) {
           console.error("Note Database: failed to roll back pasted cell changes", rollbackErr);
         }
       }
       for (const item of [...created].reverse()) {
         try {
-          await this.dataSource.trashNote(item.file, { sourceInstanceId: this.instanceId });
+          await item.undoCreate();
         } catch (rollbackErr) {
           console.error("Note Database: failed to roll back pasted record creation", rollbackErr);
         }
       }
       this.replaceDatabaseConfig(entry.config, before);
-      if (configWriteAttempted) {
-        const dbFile = this.app.vault.getAbstractFileByPath(entry.sourcePath);
-        if (dbFile instanceof TFile) {
-          try {
-            await this.dataSource.updateViewDefFile(dbFile, entry.config, this.getCurrentMutationTarget());
-          } catch (rollbackErr) {
-            console.error("Note Database: failed to roll back paste config", rollbackErr);
-          }
-        }
-      }
-      if (renamed) {
-        try {
-          await this.executeFileRenamesAtomically(fileRenames, "old");
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back pasted file names", rollbackErr);
-        }
-      }
+      await this.rollbackConfig(rollback);
+      await renamed?.rollback();
       this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
       new Notice(t("errors.batchFillFailed", { error: String(err) }));
     } finally {
@@ -9792,32 +9933,9 @@ export class DatabaseView extends FileView {
   ): Promise<void> {
     const effective = changes.filter((change) => change.key !== "file.name" && !isReadonlyFileField(change.key));
     if (effective.length === 0) return;
-    const applied: CellEditChange[] = [];
-    try {
-      const byPath = new Map<string, CellEditChange[]>();
-      for (const change of effective) {
-        const list = byPath.get(change.path) || [];
-        list.push(change);
-        byPath.set(change.path, list);
-      }
-      for (const pathChanges of byPath.values()) {
-        const file = this.app.vault.getAbstractFileByPath(pathChanges[0].path);
-        if (!(file instanceof TFile)) continue;
-        const updates: Record<string, unknown> = {};
-        for (const change of pathChanges) updates[change.key] = this.cloneFillValue(change.newValue);
-        await this.dataSource.updateFrontmatter(
-          file,
-          updates,
-          { sourceInstanceId: this.instanceId }
-        );
-        applied.push(...pathChanges);
-      }
-    } catch (err) {
-      if (applied.length) await this.applyFrontmatterChanges(applied, "old");
-      throw err;
-    }
-    if (!applied.length) return;
-    this.pushHistory({ type: "cells", label, changes: applied.map((change) => this.cloneCellChange(change)) });
+    const entry = this.getCurrentEntry();
+    await this.applyFrontmatterChangesAtomically(effective, "new");
+    this.pushHistory({ type: "cells", label, changes: effective.map((change) => this.cloneCellChange(change)) }, entry);
     if (!options.preserveCellSelection) this.clearCellSelection();
     await this.refreshAfterSave();
     if (options.preserveCellSelection) this.restorePreservedCellSelectionAfterRefresh();
@@ -9837,7 +9955,7 @@ export class DatabaseView extends FileView {
   ): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(entry.sourcePath);
     const applied: CellEditChange[] = [];
-    let configSaved = false;
+    let rollback: (() => Promise<void>) | undefined;
     const optionRename = options.reminderCompletionRename;
     const mutation = optionRename ? this.getCurrentDatabaseMutationTarget() : this.getCurrentMutationTarget();
     const releaseReminderReads = optionRename ? holdReminderReads(this.dataSource) : undefined;
@@ -9852,9 +9970,8 @@ export class DatabaseView extends FileView {
       if (optionRename) remapOptionValueReferences(entry.config, optionRename.property, optionRename.renames);
       if (file instanceof TFile) {
         this.suppressDataReload(2500);
-        await this.dataSource.updateViewDefFile(file, entry.config, mutation);
+        rollback = await this.dataSource.updateViewDefFile(file, entry.config, mutation, { reversible: true, base: entry.base });
       }
-      configSaved = true;
       const byPath = new Map<string, CellEditChange[]>();
       for (const change of changes) {
         const list = byPath.get(change.path) || [];
@@ -9877,21 +9994,14 @@ export class DatabaseView extends FileView {
     } catch (err) {
       if (applied.length > 0) {
         try {
-          await this.applyFrontmatterChanges(applied, "old");
+          await this.compensateCellChanges(applied);
         } catch (rollbackErr) {
           console.error("Note Database: failed to roll back config transaction cell values", rollbackErr);
         }
       }
       this.replaceDatabaseConfig(entry.config, before);
       reloadOptionFilters();
-      if (configSaved && file instanceof TFile) {
-        try {
-          this.suppressDataReload(2500);
-          await this.dataSource.updateViewDefFile(file, entry.config, mutation);
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back config transaction database config", rollbackErr);
-        }
-      }
+      await this.rollbackConfig(rollback);
       this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
       throw err;
     } finally { releaseReminderReads?.(); }
@@ -9908,7 +10018,7 @@ export class DatabaseView extends FileView {
       after,
       cellChanges: changes.map((change) => this.cloneCellChange(change)),
       ...(options.reminderCompletionRename ? { reminderCompletionRename: options.reminderCompletionRename } : {}),
-    });
+    }, entry);
     if (!options.preserveCellSelection) this.clearCellSelection();
     await this.refreshAfterSave();
     if (options.preserveCellSelection) this.restorePreservedCellSelectionAfterRefresh();
@@ -9920,6 +10030,8 @@ export class DatabaseView extends FileView {
     label: string,
     options: { preserveCellSelection?: boolean } = {}
   ): Promise<void> {
+    const source = this.getCurrentEntry();
+    if (!source) return;
     const effectiveChanges = changes.filter((change) => change.key !== "file.name" && !isReadonlyFileField(change.key));
     if (effectiveChanges.length === 0) return;
     this.suppressDataReload(1200);
@@ -9930,17 +10042,20 @@ export class DatabaseView extends FileView {
       updatesByPath.set(change.path, entry);
     }
     const appliedChanges: CellEditChange[] = [];
+    const valid = this.dataSource.definitionWriteGuard(source.sourcePath, source.config.id);
     for (const entry of updatesByPath.values()) {
       const pathChanges = effectiveChanges.filter((change) => change.path === entry.file.path);
       try {
         await this.dataSource.updateFrontmatter(
           entry.file,
           entry.updates,
-          { sourceInstanceId: this.instanceId }
+          { sourceInstanceId: this.instanceId, assertWritable: () => {
+            assertWriteValid(() => valid() && this.getCurrentEntry()?.sourcePath === source.sourcePath);
+          } }
         );
       } catch (err) {
         if (appliedChanges.length > 0) {
-          this.pushHistory({ type: "cells", label, changes: appliedChanges });
+          this.pushHistory({ type: "cells", label, changes: appliedChanges }, source);
           if (!options.preserveCellSelection) this.clearCellSelection();
           await this.refreshAfterSave();
           if (options.preserveCellSelection) this.restorePreservedCellSelectionAfterRefresh();
@@ -9950,7 +10065,7 @@ export class DatabaseView extends FileView {
       }
       appliedChanges.push(...pathChanges);
     }
-    this.pushHistory({ type: "cells", label, changes: appliedChanges });
+    this.pushHistory({ type: "cells", label, changes: appliedChanges }, source);
     if (!options.preserveCellSelection) this.clearCellSelection();
     await this.refreshAfterSave();
     if (options.preserveCellSelection) this.restorePreservedCellSelectionAfterRefresh();
@@ -9967,14 +10082,24 @@ export class DatabaseView extends FileView {
     new Notice(t("fileField.invalidTag", { tag: tags[0] }));
   }
 
-  private pushHistory(entry: HistoryEntry): void {
-    this.historyStack.unshift(entry);
+  private pushHistory(entry: HistoryEntry, source = this.getCurrentEntry()): void {
+    if (!source) return;
+    const sourceFile = source.sourceFile ?? this.app.vault.getAbstractFileByPath(source.sourcePath);
+    if (!(sourceFile instanceof TFile)) return;
+    this.historyStack.unshift({ ...entry, sourceFile, databaseId: source.config.id });
     if (this.historyStack.length > 15) this.historyStack.length = 15;
     if (!this.applyingHistory) {
-      this.redoStack = [];
+      this.redoStack = this.redoStack.filter(item => item.sourceFile !== sourceFile || item.databaseId !== source.config.id);
       this.cancelPendingCellCut();
     }
     this.updateUndoAction();
+  }
+
+  private historyIndex(stack: ScopedHistoryEntry[]): number {
+    const current = this.getCurrentEntry();
+    if (!current) return -1;
+    const file = this.app.vault.getAbstractFileByPath(current.sourcePath);
+    return stack.findIndex(item => item.sourceFile === file && item.databaseId === current.config.id);
   }
 
   async undoLastEdit(): Promise<void> {
@@ -9988,18 +10113,42 @@ export class DatabaseView extends FileView {
   private async replayHistory(direction: "undo" | "redo"): Promise<void> {
     if (this.buttonHistoryDamaged) { new Notice(t("button.workflow.historyBlocked")); return; }
     if (this.applyingHistory || isRecordButtonRunning(this.dataSource)) return;
+    const current = this.getCurrentEntry();
+    if (!current) return;
+    const valid = this.dataSource.definitionWriteGuard(current.sourcePath, current.config.id);
+    if (!valid()) return;
+    const stillCurrent = () => valid() && this.getCurrentEntry()?.sourcePath === current.sourcePath
+      && this.getActiveDb()?.id === current.config.id;
+    // Flush the newest edit before selecting a history entry. The file queue serializes
+    // saves, so the last in-flight commit also covers any earlier saves on this path.
+    if (this.pendingConfigSave?.entry.sourcePath === current.sourcePath) {
+      try { await this.saveConfigImmediately(); }
+      catch (error) { this.reportConfigSaveFailure(error); return; }
+    }
+    const saving = this.savingConfigs?.get(current.sourcePath);
+    if (saving) {
+      try { await saving; }
+      catch { return; } // The original caller reports a failed background save.
+    }
+    if (!stillCurrent() || this.applyingHistory || isRecordButtonRunning(this.dataSource) ||
+        this.pendingConfigSave?.entry.sourcePath === current.sourcePath || this.savingConfigs?.has(current.sourcePath)) return;
     const source = direction === "undo" ? this.historyStack : this.redoStack;
-    const destination = direction === "undo" ? this.redoStack : this.historyStack;
-    const entry = source[0];
+    const entry = source[this.historyIndex(source)];
     if (!entry) {
       new Notice(t(direction === "undo" ? "notice.nothingToUndo" : "notice.nothingToRedo"));
       this.updateUndoAction();
       return;
     }
-    this.applyingHistory = true;
+    this.applyingHistory = stillCurrent;
     try {
+      if (entry.type === "config") entry.dbPath = current.sourcePath;
       await this.applyHistoryEntry(entry, direction);
-      source.shift();
+      // An external refresh may have discarded stale entries or rebuilt either stack.
+      const latest = direction === "undo" ? this.historyStack : this.redoStack;
+      const index = latest.indexOf(entry);
+      if (index < 0) return;
+      latest.splice(index, 1);
+      const destination = direction === "undo" ? this.redoStack : this.historyStack;
       destination.unshift(entry);
       if (destination.length > 15) destination.length = 15;
       new Notice(t(direction === "undo" ? "notice.undone" : "notice.redone", { action: entry.label }));
@@ -10007,7 +10156,7 @@ export class DatabaseView extends FileView {
       console.error(`Note Database: failed to ${direction} edit`, err);
       new Notice(t("errors.updateFailed", { error: String(err) }));
     } finally {
-      this.applyingHistory = false;
+      this.applyingHistory = undefined;
       this.updateUndoAction();
     }
   }
@@ -10024,7 +10173,9 @@ export class DatabaseView extends FileView {
       for (const [key, snapshot] of Object.entries(desired)) writes[key] = snapshot.exists
         ? { kind: "set", value: snapshot.value } : { kind: "delete" };
       await this.dataSource.patchFrontmatter(entry.path, expected, writes, () => {
-        if (this.app.vault.getAbstractFileByPath(entry.path) !== entry.file) throw new Error(t("button.configurationChanged"));
+        if (!this.applyingHistory?.() || this.app.vault.getAbstractFileByPath(entry.path) !== entry.file) {
+          throw new Error(t("button.configurationChanged"));
+        }
       });
       await this.refreshAfterSave();
       this.rerenderToolbar();
@@ -10097,7 +10248,7 @@ export class DatabaseView extends FileView {
     }
     const valueDirection = direction === "undo" ? "old" : "new";
     if (entry.changes.length > 0) {
-      await this.applyFrontmatterChanges(entry.changes, valueDirection);
+      await this.applyFrontmatterChangesAtomically(entry.changes, valueDirection);
     }
     if (direction === "undo") {
       for (const created of entry.createdFiles || []) await this.removeCreatedFile(created);
@@ -10128,7 +10279,10 @@ export class DatabaseView extends FileView {
   private async removeCreatedFile(snapshot: CreatedFileSnapshot): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(snapshot.path);
     if (!(file instanceof TFile)) return;
+    if (snapshot.file && snapshot.file !== file) throw new Error(t("button.configurationChanged"));
+    snapshot.file = file;
     snapshot.content = await this.app.vault.cachedRead(file);
+    assertWriteValid(() => this.app.vault.getAbstractFileByPath(snapshot.path) === file);
     await this.dataSource.trashNote(file, { sourceInstanceId: this.instanceId });
     this.pendingNewRecords.delete(snapshot.path);
     if (this.pendingNewFilePath === snapshot.path) this.clearPendingNewRow();
@@ -10142,7 +10296,21 @@ export class DatabaseView extends FileView {
       throw new Error(`Cannot redo create because no file snapshot is available: ${snapshot.path}`);
     }
     this.dataSource.markPluginWrite(snapshot.path, this.instanceId);
-    await this.app.vault.create(snapshot.path, snapshot.content);
+    const previous = snapshot.file;
+    const source = this.getCurrentEntry();
+    const restored = await this.app.vault.create(snapshot.path, snapshot.content);
+    snapshot.file = restored;
+    // Only our own successful redo can transfer history to a new file instance.
+    if (!previous) return;
+    for (const item of [...this.historyStack, ...this.redoStack]) {
+      if (item.databaseId !== source?.config.id || (source.sourceFile && item.sourceFile !== source.sourceFile)) continue;
+      if (item.type === "button" && item.file === previous) item.file = restored;
+      if (item.type === "config" && item.renamedFiles) {
+        item.renamedFiles = item.renamedFiles.map(file => file === previous ? restored : file);
+      }
+      const changes = item.type === "cells" ? item.changes : item.type === "config" ? item.cellChanges : undefined;
+      for (const change of changes ?? []) if (change.file === previous) change.file = restored;
+    }
   }
 
   private async applyConfigHistoryEntry(entry: ConfigHistoryEntry, direction: "undo" | "redo"): Promise<void> {
@@ -10172,8 +10340,9 @@ export class DatabaseView extends FileView {
     const restoredCreated: CreatedFileSnapshot[] = [];
     let historyChanges: CellEditChange[] = [];
     let cellValuesApplied = false;
-    let renamed = false;
+    let renamed: RenameBatch | undefined;
     let reminderCompletionApplied = false;
+    let rollback: (() => Promise<void>) | undefined;
     const releaseReminderReads = entry.reminderCompletionRename ? holdReminderReads(this.dataSource) : undefined;
     try {
       // Undo must remove newly-created files first: a created path may intentionally reuse a
@@ -10187,9 +10356,8 @@ export class DatabaseView extends FileView {
         }
       }
       if (entry.fileRenames?.length) {
-        await this.executeFileRenamesAtomically(entry.fileRenames, renameDirection);
+        renamed = await this.executeFileRenamesAtomically(entry.fileRenames, renameDirection, entry.renamedFiles);
         this.remapTransientRecordPaths(entry.fileRenames, renameDirection);
-        renamed = true;
       }
       this.replaceDatabaseConfig(target.config, direction === "undo" ? entry.before : entry.after);
       this.configSnapshots.set(this.getConfigHistoryKey(target), this.cloneDatabaseConfig(target.config));
@@ -10201,10 +10369,11 @@ export class DatabaseView extends FileView {
       this.viewStateStore.clear();
       this.viewState = undefined;
       const file = this.app.vault.getAbstractFileByPath(target.sourcePath);
-      if (file instanceof TFile) {
-        this.suppressDataReload(2500);
-        await this.dataSource.updateViewDefFile(file, target.config, this.getCurrentDatabaseMutationTarget());
+      if (!(file instanceof TFile) || (target.sourceFile && target.sourceFile !== file) || this.applyingHistory?.() === false) {
+        throw new Error(t("button.configurationChanged"));
       }
+      this.suppressDataReload(2500);
+      rollback = await this.dataSource.updateViewDefFile(file, target.config, this.getCurrentDatabaseMutationTarget(), { reversible: true, base: target.base });
       if (entry.cellChanges?.length) {
         historyChanges = entry.fileRenames?.length
           ? this.remapCellChangePaths(entry.cellChanges, entry.fileRenames, renameDirection)
@@ -10245,30 +10414,18 @@ export class DatabaseView extends FileView {
       }
       if (cellValuesApplied) {
         try {
-          await this.applyFrontmatterChangesAtomically(historyChanges, valueDirection === "new" ? "old" : "new");
+          await this.compensateCellChanges(historyChanges, valueDirection === "new" ? "old" : "new");
         } catch (rollbackErr) {
           console.error("Note Database: failed to restore cell values after history replay failure", rollbackErr);
         }
       }
       this.replaceDatabaseConfig(target.config, previous);
       this.configSnapshots.set(this.getConfigHistoryKey(target), this.cloneDatabaseConfig(target.config));
-      const file = this.app.vault.getAbstractFileByPath(target.sourcePath);
-      if (file instanceof TFile) {
-        try {
-          this.suppressDataReload(2500);
-          await this.dataSource.updateViewDefFile(file, target.config, this.getCurrentDatabaseMutationTarget());
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to restore config after history replay failure", rollbackErr);
-        }
-      }
+      await this.rollbackConfig(rollback);
       if (renamed && entry.fileRenames?.length) {
         const rollbackDirection = renameDirection === "new" ? "old" : "new";
-        try {
-          await this.executeFileRenamesAtomically(entry.fileRenames, rollbackDirection);
-          this.remapTransientRecordPaths(entry.fileRenames, rollbackDirection);
-        } catch (rollbackErr) {
-          console.error("Note Database: failed to roll back history file rename", rollbackErr);
-        }
+        await renamed.rollback();
+        this.remapTransientRecordPaths(entry.fileRenames, rollbackDirection);
       }
       if (direction === "undo") {
         for (const created of removedCreated) {
@@ -10302,6 +10459,7 @@ export class DatabaseView extends FileView {
       const entry = this.viewEntries.find((candidate) => candidate.sourcePath === step.path);
       if (!entry) continue;
       this.replaceDatabaseConfig(entry.config, step.after as DatabaseConfig);
+      if (entry.sourceFile) entry.base = this.dataSource.definitionSnapshot(entry.sourceFile);
       linkDatabaseSchema(entry.config);
       this.configSnapshots.set(this.getConfigHistoryKey(entry), this.cloneDatabaseConfig(entry.config));
     }
@@ -10337,7 +10495,7 @@ export class DatabaseView extends FileView {
 
   private updateUndoAction(): void {
     if (!this.undoActionEl) return;
-    const disabled = this.historyStack.length === 0;
+    const disabled = this.historyIndex(this.historyStack) < 0;
     this.undoActionEl.toggleClass("is-disabled", disabled);
     this.undoActionEl.setAttribute("aria-disabled", String(disabled));
     this.undoActionEl.setAttribute("title", disabled ? t("notice.nothingToUndo") : t("toolbar.undo"));
@@ -10845,7 +11003,7 @@ export class DatabaseView extends FileView {
     if (!currentRule) {
       state.sortRules = [{ field: col.key, direction: "asc" }];
     } else if (currentRule.direction === "asc") {
-      state.sortRules = [{ field: col.key, direction: "desc" }];
+      state.sortRules = [{ ...currentRule, direction: "desc" }];
     } else {
       state.sortRules = [];
     }
@@ -11075,19 +11233,28 @@ export class DatabaseView extends FileView {
     config = this.getConfig()
   ): Promise<void> {
     if (!config || this.syncingComputed) return;
-    const activeDb = this.getCurrentEntry()?.config;
+    const entry = this.getCurrentEntry();
+    if (!entry) return;
+    const sourceValid = this.dataSource.definitionWriteGuard(entry.sourcePath, entry.config.id);
+    const targetsValid = rollupWriteGuard(this.dataSource, config.schema, id => {
+      const path = this.viewEntries.find(candidate => candidate.config.id === id)?.sourcePath;
+      const file = path && this.app.vault.getAbstractFileByPath(path);
+      return file instanceof TFile ? file : undefined;
+    });
+    const valid = () => sourceValid() && targetsValid();
+    if (!targetsValid()) {
+      if (notify) new Notice(t("notice.rollupUnavailable"));
+      return;
+    }
     this.syncingComputed = true;
     try {
       const computedColumns = config.schema.columns.filter((col) => col.type === "computed");
-      const db = activeDb;
-      const records = db
-        ? this.dataSource.getRecordsForDatabase(this.getEffectiveConfig(db, config))
-        : this.rows.map((row) => ({ file: row.file, frontmatter: row.frontmatter }));
-      const rollupValues = db
-        ? this.calculateRelationRollups(records, db)?.result.valuesByPath
-        : undefined;
+      const db = entry.config;
+      const records = this.dataSource.getRecordsForDatabase(this.getEffectiveConfig(db, config));
+      const rollupValues = this.calculateRelationRollups(records, db)?.result.valuesByPath;
       let changed = 0;
       for (const record of records) {
+        if (!valid()) return;
         const computed = evaluateComputedFields(
           config.schema.computedFields,
           config.schema.columns,
@@ -11107,12 +11274,17 @@ export class DatabaseView extends FileView {
           }
         }
         if (Object.keys(updates).length > 0) {
-          await this.dataSource.updateFrontmatter(
-            record.file,
-            updates,
-            { sourceInstanceId: this.instanceId }
-          );
-          changed += 1;
+          try {
+            await this.dataSource.updateFrontmatter(
+              record.file,
+              updates,
+              { sourceInstanceId: this.instanceId, assertWritable: () => assertWriteValid(valid) }
+            );
+            changed += 1;
+          } catch (error) {
+            if (!(error instanceof WriteInvalidatedError)) throw error;
+            if (!valid() || this.getCurrentEntry()?.sourcePath !== entry.sourcePath) return;
+          }
         }
       }
       if (notify) new Notice(t("notice.syncedFormulas", { count: changed }));
@@ -11193,13 +11365,14 @@ export class DatabaseView extends FileView {
     });
   }
 
-  refresh(options: { viewport?: DatabaseViewportRequest } = {}): void {
+  refresh(options: { viewport?: DatabaseViewportRequest; reuseRows?: boolean } = {}): void {
     // 数据重读后目标库成员可能变化：失效 relation 状态判定的记忆化。
     this.invalidateRelationScopeMemo();
     if (!this.containerEl_) return;
-    // Snapshot the complete table order (not this.rows) — group reordering or
-    // filtering may change the visible row order without changing this.rows.
-    const prevRenderedPaths = this.getRenderedTableRowPaths().join("\n");
+    // Group reordering or column visibility can change which cells fall in a range.
+    const grid = () => this.cellSelection
+      ? JSON.stringify([this.getRenderedTableRowPaths(), this.getRenderedTableColumnKeys()]) : undefined;
+    const previousGrid = grid();
     const nextViewType = this.hasActiveDatabase() ? (this.getConfig()?.viewType || "table") : "table";
     const viewportMode = resolveDatabaseViewportMode(this.lastRenderedViewType, nextViewType, options.viewport);
     const viewport = viewportMode === "preserve-anchor" ? captureDatabaseViewport(this.containerEl_) : undefined;
@@ -11210,17 +11383,12 @@ export class DatabaseView extends FileView {
     // All view types use the same cleanup selector so that render() always
     // rebuilds elements in a fixed order (summary → chart/table/…).
     this.containerEl_.querySelectorAll(
-      ":scope > .db-table, :scope > .db-table-wrap, :scope > .db-grouped-table, :scope > .db-board, :scope > .db-gallery, :scope > .db-gallery-grouped, :scope > .db-gallery-total-header, :scope > .db-list, :scope > .db-list-grouped, :scope > .db-list-total-header, :scope > .db-chart, :scope > .db-chart-empty, :scope > .db-chart-number, :scope > .db-calendar, :scope > .db-timeline, :scope > .db-summary, :scope > .db-selection-status-bar, :scope > .db-empty"
+      ":scope > .db-view-page, :scope > .db-table, :scope > .db-table-wrap, :scope > .db-grouped-table, :scope > .db-board, :scope > .db-gallery, :scope > .db-gallery-grouped, :scope > .db-gallery-total-header, :scope > .db-list, :scope > .db-list-grouped, :scope > .db-list-total-header, :scope > .db-chart, :scope > .db-chart-empty, :scope > .db-chart-number, :scope > .db-calendar, :scope > .db-timeline, :scope > .db-summary, :scope > .db-selection-status-bar, :scope > .db-empty"
     )
       .forEach(el => el.remove());
-    this.render();
-    // Detect whether the rendered row order changed (sort, filter, search,
-    // group order, view switch, data reload).  Use logical table paths, not
-    // this.rows, so group reordering is also detected.
-    const nextRenderedPaths = this.getRenderedTableRowPaths().join("\n");
-    if (prevRenderedPaths !== nextRenderedPaths) {
-      this.collapseCellSelectionForRowSetChange();
-    }
+    this.render(options.reuseRows);
+    if (previousGrid && previousGrid !== grid()) this.collapseCellSelectionForRowSetChange();
+    else if (this.cellSelection) this.renderCellSelectionClasses();
     if (viewport && this.containerEl_) {
       if (viewport.rowAnchor) this.tableRenderer.ensureRowPath(viewport.rowAnchor.path);
       restoreDatabaseViewport(this.containerEl_, viewport);
@@ -11233,6 +11401,7 @@ export class DatabaseView extends FileView {
       this.containerEl_.scrollTop = 0;
       this.containerEl_.scrollLeft = 0;
     }
+    if (!this.hasActiveDatabase()) return;
     this.updateStickyOffsets();
     if (this.showColumnManager) {
       this.renderColumnManager();

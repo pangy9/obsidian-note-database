@@ -198,6 +198,8 @@ export interface NewRecordTemplateConfig {
 }
 
 export interface SortRule {
+  /** Omitted for automatic (legacy type-specific order). */
+  emptyPosition?: "first" | "last";
   field: string;
   direction: "asc" | "desc";
 }
@@ -455,6 +457,8 @@ export interface ViewConfig {
   filters?: FilterRule[];
   /** Optional maximum number of rows shown by this view, imported from Obsidian Bases limit. */
   resultLimit?: number;
+  /** First render and load-more batch size. Does not truncate query results. */
+  pageSize?: number;
   /** Ordered summary rules. The same property may appear more than once with different aggregations. */
   summaryRules?: SummaryRuleDef[];
   /** Ordered conditional formatting rules scoped to this view. */

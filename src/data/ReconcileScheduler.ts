@@ -50,6 +50,14 @@ export class ReconcileScheduler {
     }, delayMs);
   }
 
+  /** An immediate user-initiated read already used the first attempt. */
+  retryAfterFailure(path: string): void {
+    if (this.pending.has(path)) return;
+    this.schedule(path, RECONCILE_BACKOFF_MS[0]);
+    const entry = this.pending.get(path);
+    if (entry) entry.attempts = 1;
+  }
+
   /** 立即执行（绕过延迟）；仍受同路径去重约束。 */
   scheduleNow(path: string): void {
     if (this.destroyed || !path) return;
@@ -97,15 +105,14 @@ export class ReconcileScheduler {
       entry.running = false;
     }
     if (this.destroyed || this.pending.get(path) !== entry) return;
+    // A final failed read can be stale too. Honor one last in-flight signal
+    // without allowing a stream of failures to reset the retry budget.
+    if (entry.dirty && (success || entry.attempts === RECONCILE_BACKOFF_MS.length)) {
+      entry.attempts = success ? 0 : entry.attempts + 1;
+      this.schedule(path);
+      return;
+    }
     if (success) {
-      if (entry.dirty) {
-        // 执行期间路径再次变脏（如外部修改）：旧读取成功不等于覆盖了新变化，再跑一轮。
-        entry.timer = this.deps.setTimer(() => {
-          entry.timer = null;
-          void this.execute(path, entry);
-        }, 0);
-        return;
-      }
       this.pending.delete(path);
       return;
     }

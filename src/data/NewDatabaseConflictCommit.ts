@@ -1,4 +1,4 @@
-import type { DataSource, ViewDefSnapshot } from "./DataSource";
+import type { DataSource, TransactionFiles, ViewDefSnapshot } from "./DataSource";
 import type { DatabaseConfig } from "./types";
 import { executeDataSteps, type ReversibleDataStep } from "./EmbeddedDataHistory";
 
@@ -16,15 +16,16 @@ export async function commitNewDatabaseConflictChanges(
   changes: readonly NewDatabaseConflictConfigChange[],
   sourceInstanceId: string,
 ): Promise<void> {
+  const files: TransactionFiles["files"] = new Map();
   const steps: ReversibleDataStep[] = changes.map(({ path, dbId, before, after, afterPayload }) => ({
     description: path,
-    apply: async (direction) => {
+    apply: async (direction, compensating) => {
       await dataSource.patchViewDefConfig(
         path,
         direction === "forward" ? before.rawPayload : afterPayload,
         direction === "forward" ? afterPayload : before.rawPayload,
         direction === "forward" ? after : before.typedConfig,
-        { dbId, dbPath: path, sourceInstanceId },
+        { dbId, dbPath: path, sourceInstanceId }, undefined, { files, compensating },
       );
     },
   }));

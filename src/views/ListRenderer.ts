@@ -1,3 +1,4 @@
+import type { ViewPagination } from "./ViewPagination";
 import { renderRecordButton, type RunRecordButton } from "./RecordButtonRenderer";
 import { App, Menu, setIcon, setTooltip } from "obsidian";
 import { isObsidianTagsKey, resolveOptionDisplay, toBooleanValue, toMultiSelectValuesForKey } from "../data/ColumnTypes";
@@ -22,7 +23,7 @@ import { renderRating, renderProgress, renderProgressRing } from "./NumberDispla
 import { renderRelationValue } from "./RelationValueRenderer";
 import { renderInlineMarkdown, resolveInlineImageSrc, valueToTooltip } from "./InlineMarkdownRenderer";
 import { getFieldWidth } from "./ColumnWidth";
-import { bindGroupToggle, renderGroupExpandControls } from "./GroupExpandControls";
+import { bindGroupToggle, renderGroupCount, renderGroupExpandControls } from "./GroupExpandControls";
 import { type GroupCollapse, getGroupVisibleCount } from "../data/GroupVisibility";
 import { DragDropFeedbackState, resolveDropPlacement } from "./DragDropFeedback";
 import { resolveTitleFieldDisplay } from "../data/TitleFieldDisplay";
@@ -42,6 +43,7 @@ export interface ListGroup {
 }
 
 export interface ListRendererActions {
+  page?: ViewPagination;
   /** U1-REL-1：relation 列状态判定所需目标库条目集合（缺省仅做 missing 检测）。 */
   getRelationScopePaths?(col: ColumnDef): ReadonlySet<string> | undefined;
   openRow(row: RowData): void;
@@ -93,9 +95,10 @@ export class ListRenderer {
   render(container: HTMLElement, config: ViewConfig, rows: RowData[]): void {
     this.clear(container);
     this.rowByPath = new Map(rows.map((row) => [row.file.path, row]));
-    this.renderTotalHeader(container, rows);
+    const displayed = this.actions.page?.take(rows) ?? rows;
+    this.renderTotalHeader(container, displayed, rows.length);
     const list = this.createList(container, config);
-    for (const row of rows) this.renderRow(list, config, row, undefined, undefined, undefined, rows);
+    for (const row of displayed) this.renderRow(list, config, row, undefined, undefined, undefined, rows);
     this.renderNewRow(list, undefined, rows);
   }
 
@@ -117,32 +120,36 @@ export class ListRenderer {
       });
       toggle.createSpan({ cls: "db-collapse-triangle" });
       bindGroupToggle(toggle, this.actions.groupCollapse, groupField, group.key, collapsed);
-      this.renderGroupCheckbox(label, group.rows);
+      const count = getGroupVisibleCount(config, groupField, group.key, group.rows.length);
+      const candidates = collapsed ? [] : group.rows.slice(0, count);
+      const displayed = this.actions.page?.take(candidates, groupField
+        ? { field: groupField, key: group.key, rows: group.rows } : undefined) ?? candidates;
+      this.renderGroupCheckbox(label, displayed);
       renderGroupLabel(label, config, groupField, group.key, "db-list-group-title");
-      label.createSpan({ cls: "db-list-group-count", text: String(group.count) });
-      this.actions.renderGroupSummaries?.(label, group.rows, config);
+      renderGroupCount(label, "db-list-group-count", config, displayed.length, group.count);
+      if (displayed.length) this.actions.renderGroupSummaries?.(label, displayed, config);
       if (collapsed) continue;
       const list = this.createList(section, config);
       this.setupGroupDropTarget(list, groupField, group.key);
-      const visibleCount = getGroupVisibleCount(config, groupField, group.key, group.rows.length);
-      for (const row of group.rows.slice(0, visibleCount)) this.renderRow(list, config, row, groupField, group.key, groups, group.rows);
+      for (const row of displayed) this.renderRow(list, config, row, groupField, group.key, groups, group.rows);
       const computedGroup = isComputedGroupField(config, groupField);
       this.renderNewRow(list, computedGroup ? undefined : { [groupField]: group.key || "" }, group.rows, computedGroup);
       renderGroupExpandControls(list, config, groupField, group.key, group.rows.length, this.actions);
     }
   }
 
-  private renderTotalHeader(container: HTMLElement, rows: RowData[]): void {
+  private renderTotalHeader(container: HTMLElement, rows: RowData[], total: number): void {
     const header = container.createDiv({ cls: "db-list-total-header" });
     const label = header.createSpan({ cls: "db-list-group-header-label" });
     this.renderGroupCheckbox(label, rows);
     label.createSpan({ cls: "db-list-group-title", text: t("common.total") });
-    label.createSpan({ cls: "db-list-group-count", text: String(rows.length) });
+    label.createSpan({ cls: "db-list-group-count", text: String(total) });
   }
 
   private renderGroupCheckbox(parent: HTMLElement, rows: RowData[]): void {
     if (this.actions.isReadOnly) return;
     const checkbox = parent.createEl("input", { cls: "db-list-group-checkbox", attr: { type: "checkbox" } });
+    checkbox.disabled = !rows.length;
     checkbox.checked = this.actions.areAllRowsSelected(rows);
     checkbox.indeterminate = rows.some((row) => this.actions.isRowSelected(row)) && !checkbox.checked;
     checkbox.onclick = (event) => event.stopPropagation();
@@ -206,7 +213,7 @@ export class ListRenderer {
       });
       markNoteHoverLink(title, row.file.path, row.file.path);
       if (titleDisplay.isFileTitle) {
-        renderStackedFileTitle(title, getFileTitleDisplay(row, Array.from(this.rowByPath.values())), true);
+        renderStackedFileTitle(title, getFileTitleDisplay(row), true);
       } else {
         title.textContent = titleDisplay.text;
         if (titleDisplay.isEmpty) title.addClass("is-empty-title");
@@ -497,7 +504,7 @@ export class ListRenderer {
   }
 
   private getCellValue(row: RowData, col: ColumnDef): unknown {
-    if (col.key === "file.name") return getFileTitleDisplay(row, Array.from(this.rowByPath.values())).displayPath;
+    if (col.key === "file.name") return getFileTitleDisplay(row).displayPath;
     if (isFileFieldKey(col.key)) return getRowFileFieldValue(row, col.key);
     if (col.type === "computed" || col.type === "rollup") {
       return row.computed[col.type === "computed" ? col.computedKey || col.key : col.key];

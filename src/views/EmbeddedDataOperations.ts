@@ -21,16 +21,17 @@ import { planEmbeddedGroupWrite } from "../data/EmbeddedEditing";
 import { generateRanks, rankBetween, rebalanceRanks } from "../data/ManualOrder";
 import type { CellOptionTransaction } from "./CellRenderer";
 
-export interface EmbeddedOperationContext { path: string; dbId: string; viewId: string }
+export interface EmbeddedOperationContext { path: string; dbId: string; viewId: string; valid?: () => boolean }
 export interface EmbeddedCellWrite { path: string; column: ColumnDef; value: unknown }
 interface FileRef { file: TFile | null }
 type Snapshots = Record<string, FrontmatterKeySnapshot>;
 
 /** Production adapter for reversible embedded data mutations. All operation families share history. */
 export class EmbeddedDataOperations {
-  private histories = new Map<string, EmbeddedDataHistory>();
+  private histories = new WeakMap<TFile, { dbId: string; path: string; history: EmbeddedDataHistory }>();
   private refs = new WeakMap<TFile, FileRef>();
   private active = 0;
+  private replayGuard?: () => boolean;
   constructor(
     private app: App,
     private data: DataSource,
@@ -43,18 +44,33 @@ export class EmbeddedDataOperations {
     private renameReminderCompletion?: (databaseId: string, change: ReminderCompletionRename, reverse: boolean) => Promise<void>,
   ) {}
   get busy(): boolean { return this.active > 0; }
-  private history(path: string): EmbeddedDataHistory {
-    let history = this.histories.get(path);
-    if (!history) { history = new EmbeddedDataHistory(); this.histories.set(path, history); }
+  private history(ctx: EmbeddedOperationContext): EmbeddedDataHistory {
+    const file = this.app.vault.getAbstractFileByPath(ctx.path);
+    if (!(file instanceof TFile)) return new EmbeddedDataHistory();
+    const existing = this.histories.get(file);
+    // Operations capture their source path, so a rename invalidates those closures.
+    if (existing?.dbId === ctx.dbId && existing.path === ctx.path) return existing.history;
+    const history = new EmbeddedDataHistory();
+    this.histories.set(file, { dbId: ctx.dbId, path: ctx.path, history });
     return history;
   }
-  get canUndo(): boolean { const ctx = this.context(); return !!ctx && this.history(ctx.path).canUndo; }
-  get canRedo(): boolean { const ctx = this.context(); return !!ctx && this.history(ctx.path).canRedo; }
-  get undoLabel(): string | undefined { const ctx = this.context(); return ctx && this.history(ctx.path).undoLabel; }
+  get canUndo(): boolean { const ctx = this.context(); return !!ctx && this.history(ctx).canUndo; }
+  get canRedo(): boolean { const ctx = this.context(); return !!ctx && this.history(ctx).canRedo; }
+  get undoLabel(): string | undefined { const ctx = this.context(); return ctx && this.history(ctx).undoLabel; }
+
+  private operationContext(): EmbeddedOperationContext | undefined {
+    const ctx = this.context();
+    if (!ctx) return;
+    return { ...ctx, valid: this.data.definitionWriteGuard?.(ctx.path, ctx.dbId) };
+  }
 
   private assertContext(ctx: EmbeddedOperationContext): void {
     const now = this.context();
-    if (!this.writable() || now?.path !== ctx.path || now.dbId !== ctx.dbId) throw new Error(t("notice.editInFullView"));
+    const valid = this.replayGuard ?? ctx.valid;
+    if ((valid && !valid()) || now?.path !== ctx.path || now.dbId !== ctx.dbId) {
+      throw new Error(t("button.configurationChanged"));
+    }
+    if (!this.writable()) throw new Error(t("notice.editInFullView", { action: t("common.edit") }));
   }
   private getRef(path: string): FileRef {
     const file = this.app.vault.getAbstractFileByPath(path);
@@ -74,12 +90,12 @@ export class EmbeddedDataOperations {
     };
   }
   private async run(label: string, prepare: (ctx: EmbeddedOperationContext) => Promise<ReversibleDataStep[]>, afterCommit?: () => Promise<void>): Promise<boolean> {
-    const ctx = this.context();
+    const ctx = this.operationContext();
     if (!ctx || !this.writable()) return false;
     this.active++;
     this.busyChanged(true);
     try {
-      const changed = await this.history(ctx.path).perform(label, async () => {
+      const changed = await this.history(ctx).perform(label, async () => {
         await this.beforePrepare();
         this.assertContext(ctx);
         const steps = await prepare(ctx);
@@ -97,19 +113,20 @@ export class EmbeddedDataOperations {
     } finally { this.active--; this.busyChanged(this.busy); this.refresh(); }
   }
   async replay(direction: "undo" | "redo"): Promise<void> {
-    const ctx = this.context();
+    const ctx = this.operationContext();
     if (!ctx || !this.writable() || this.busy) return;
     this.active++;
     this.busyChanged(true);
     try {
       await this.beforePrepare();
       this.assertContext(ctx);
-      const label = await this.history(ctx.path).replay(direction);
+      this.replayGuard = ctx.valid;
+      const label = await this.history(ctx).replay(direction);
       if (label) new Notice(t(direction === "undo" ? "notice.undone" : "notice.redone", { action: label }));
     } catch (error) {
       console.error("Note Database: embedded history replay failed", error);
       new Notice(t("errors.updateFailed", { error: String(error) }));
-    } finally { this.active--; this.busyChanged(this.busy); this.refresh(); }
+    } finally { this.replayGuard = undefined; this.active--; this.busyChanged(this.busy); this.refresh(); }
   }
 
   private snapshotsStep(ctx: EmbeddedOperationContext, path: string, ref: FileRef, before: Snapshots, after: Snapshots): ReversibleDataStep {
@@ -143,13 +160,14 @@ export class EmbeddedDataOperations {
     change(after, view);
     if (configsDeepEqual(snapshot.typedConfig, after)) return undefined;
     const rawAfter = this.data.serializeDatabaseConfig(after);
+    const files = new Map<string, TFile>();
     const mutation = { dbId: ctx.dbId, dbPath: ctx.path, sourceInstanceId: this.sourceInstanceId };
     return { description: ctx.path, apply: async (direction, compensating) => {
       await this.data.patchViewDefConfig(ctx.path,
         direction === "forward" ? snapshot.rawPayload : rawAfter,
         direction === "forward" ? rawAfter : snapshot.rawPayload,
         direction === "forward" ? after : snapshot.typedConfig, mutation,
-        this.guard(ctx, compensating, ctx.path, ref));
+        this.guard(ctx, compensating, ctx.path, ref), { files, compensating });
     } };
   }
   private fileStep(ctx: EmbeddedOperationContext, path: string, ref: FileRef, before: string | null, after: string | null): ReversibleDataStep {
@@ -411,10 +429,11 @@ export class EmbeddedDataOperations {
     frontmatter: Record<string, unknown>,
     body: string,
     processTemplate?: (file: TFile) => Promise<void>,
+    onCreated?: (file: TFile) => void,
   ): Promise<boolean> {
+    const ref: FileRef = { file: null };
     return this.run(t("notice.createEntry"), async (ctx) => {
       const { path, content } = this.data.prepareNoteCreation(folder, filename, frontmatter, body);
-      const ref: FileRef = { file: null };
       if (!processTemplate) return [this.fileStep(ctx, path, ref, null, content)];
       // Templater edits the newly created file. Capture its final bytes so undo
       // checks the real content and redo restores it without running scripts again.
@@ -445,7 +464,9 @@ export class EmbeddedDataOperations {
           new Notice(t("errors.updateFailed", { error: String(error) }));
         }
       } }];
-    });
+    }, onCreated ? async () => {
+      if (ref.file) onCreated(ref.file);
+    } : undefined);
   }
   delete(paths: string[]): Promise<boolean> {
     const targets = [...new Set(paths)];

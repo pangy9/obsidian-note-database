@@ -71,10 +71,8 @@ A database never duplicates your notes — the eight views are just different le
 
 ## New in 1.3.6
 
-- **Load in batches** Choose how many records to load at a time under Display and loading. Select Load more to continue. Overall totals include all matches, while group totals include only displayed records. You can also set a default for new views.
-- **Sort empty values** Each sort rule can put empty values and notes with a missing property first or last. Auto keeps the existing sort order.
-- **Faster formulas** Editing one note recalculates just that note when the formula depends only on its own properties. Cross-note formulas and rollups still update affected results.
-- **Sync and saving** Note Database rechecks database definitions after sync and pauses affected writes when a definition is incomplete. This helps prevent older settings from overwriting newer changes.
+- Load records in batches and choose whether empty values appear first or last when sorting.
+- Improved formula calculations and fixed issues with syncing and displaying grouped records.
 
 ## Task reminders, continuous timeline, and view settings
 
